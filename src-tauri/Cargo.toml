@@ -1,6 +1,6 @@
 [package]
 name = "server-ops-desktop"
-version = "0.2.0"
+version = "0.2.1"
 description = "轻量零侵入 SSH 服务器监控与自动告警桌面工具"
 authors = ["ServerOps"]
 edition = "2021"

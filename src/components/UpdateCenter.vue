@@ -16,6 +16,7 @@ const modalOpen = ref(false)
 const notice = ref('')
 const error = ref('')
 const downloading = ref(false)
+const cancelled = ref(false)
 const progress = ref<UpdateProgressEvent | null>(null)
 const downloaded = ref<DownloadedUpdateInfo | null>(null)
 const applying = ref(false)
@@ -26,7 +27,12 @@ const showBanner = computed(
 )
 const asset = computed(() => result.value?.preferredAsset ?? null)
 const canDownload = computed(
-  () => !!asset.value && !!result.value?.sha256sumsUrl && !downloading.value && !downloaded.value
+  () =>
+    !!asset.value &&
+    !!result.value?.sha256sumsUrl &&
+    !downloading.value &&
+    !downloaded.value &&
+    !applying.value
 )
 
 function formatBytes(n: number): string {
@@ -41,6 +47,9 @@ function formatSpeed(bps: number): string {
 }
 
 const stageText = computed(() => {
+  if (applying.value) {
+    return asset.value?.kind === 'installer' ? '正在启动安装程序…' : '正在重启更新…'
+  }
   switch (progress.value?.stage) {
     case 'fetching_sums':
       return '正在获取校验清单…'
@@ -57,7 +66,7 @@ const stageText = computed(() => {
 
 /** manual=true 为用户点「检查更新」：无新版/失败都要给反馈；启动静默检查只在有新版时出横幅。 */
 async function check(manual: boolean) {
-  if (!inTauri || checking.value) return
+  if (!inTauri || checking.value || downloading.value || applying.value) return
   checking.value = true
   if (manual) {
     error.value = ''
@@ -66,6 +75,12 @@ async function check(manual: boolean) {
   try {
     const r = await api.checkForUpdates()
     result.value = r
+    if (!r.hasUpdate || (downloaded.value && downloaded.value.targetVersion !== r.latestVersion)) {
+      downloaded.value = null
+      progress.value = null
+    } else if (manual && !downloaded.value) {
+      progress.value = null
+    }
     if (r.hasUpdate) {
       bannerDismissed.value = false
       if (manual) modalOpen.value = true
@@ -87,12 +102,14 @@ async function check(manual: boolean) {
 async function startDownload() {
   const r = result.value
   const a = asset.value
-  if (!r || !a || !r.sha256sumsUrl || downloading.value) return
+  if (!r || !a || !r.sha256sumsUrl || downloading.value || applying.value) return
   error.value = ''
+  cancelled.value = false
   downloading.value = true
   progress.value = null
+  let info: DownloadedUpdateInfo | null = null
   try {
-    downloaded.value = await api.downloadUpdate({
+    info = await api.downloadUpdate({
       targetVersion: r.latestVersion,
       assetName: a.name,
       assetKind: a.kind,
@@ -101,14 +118,19 @@ async function startDownload() {
       sha256sumsUrl: r.sha256sumsUrl,
       expectedSize: a.size,
     })
+    downloaded.value = info
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
     downloading.value = false
   }
+  if (info && !cancelled.value && !r.isDevBuild) {
+    await applyAndRestart()
+  }
 }
 
 async function cancelDownload() {
+  cancelled.value = true
   await api.cancelUpdateDownload().catch(() => undefined)
 }
 
@@ -126,7 +148,7 @@ async function applyAndRestart() {
 }
 
 function closeModal() {
-  if (downloading.value) return
+  if (downloading.value || applying.value) return
   modalOpen.value = false
 }
 
@@ -164,7 +186,7 @@ defineExpose({ check, checking })
     <div class="modal">
       <div class="modal-head">
         <span class="modal-title">检查更新</span>
-        <button class="icon-btn" :disabled="downloading" @click="closeModal">
+        <button class="icon-btn" :disabled="downloading || applying" @click="closeModal">
           <X :size="16" />
         </button>
       </div>
@@ -206,7 +228,15 @@ defineExpose({ check, checking })
             :disabled="!canDownload"
             @click="startDownload"
           >
-            <Download :size="14" /> 下载更新
+            <Download v-if="result.isDevBuild || asset?.kind === 'installer'" :size="14" />
+            <RefreshCw v-else :size="14" />
+            {{
+              result.isDevBuild
+                ? '下载更新'
+                : asset?.kind === 'installer'
+                  ? '下载并启动安装'
+                  : '一键更新并重启'
+            }}
           </button>
           <button
             v-else
@@ -214,8 +244,16 @@ defineExpose({ check, checking })
             :disabled="applying || result.isDevBuild"
             @click="applyAndRestart"
           >
-            <RefreshCw :size="14" />
-            {{ asset?.kind === 'installer' ? '启动安装程序并退出' : '立即重启更新' }}
+            <RefreshCw :size="14" :class="{ spinning: applying }" />
+            {{
+              applying
+                ? asset?.kind === 'installer'
+                  ? '正在启动安装程序…'
+                  : '正在重启更新…'
+                : asset?.kind === 'installer'
+                  ? '启动安装程序并退出'
+                  : '立即重启更新'
+            }}
           </button>
           <button class="btn" :disabled="downloading || applying" @click="closeModal">
             稍后再说
@@ -378,5 +416,16 @@ defineExpose({ check, checking })
 .btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+.spinning {
+  animation: spin 1s linear infinite;
+}
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 </style>

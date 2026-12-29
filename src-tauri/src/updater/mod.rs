@@ -1513,18 +1513,27 @@ pub fn apply_update_and_restart(
     Ok(())
 }
 
-/// 从命令行参数解析 `--wait-pid <PID>`。
-pub fn parse_wait_pid_from_args() -> Option<u32> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--wait-pid" {
-            return args.next().and_then(|v| v.parse::<u32>().ok());
+fn parse_wait_pid_from_iter<I, S>(args: I) -> Option<u32>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == "--wait-pid" {
+            return iter.next().and_then(|v| v.as_ref().parse::<u32>().ok());
         }
-        if let Some(rest) = arg.strip_prefix("--wait-pid=") {
+        if let Some(rest) = s.strip_prefix("--wait-pid=") {
             return rest.parse::<u32>().ok();
         }
     }
     None
+}
+
+/// 从命令行参数解析 `--wait-pid <PID>`。
+pub fn parse_wait_pid_from_args() -> Option<u32> {
+    parse_wait_pid_from_iter(std::env::args().skip(1))
 }
 
 #[cfg(target_os = "windows")]
@@ -1570,15 +1579,21 @@ fn cleanup_update_leftovers() {
     }
 }
 
-/// 启动后等待旧进程退出（最多 10 秒，在后台线程执行不阻塞首屏），并清理 `.old` 与临时残留。
-pub fn spawn_post_update_cleanup(wait_pid: Option<u32>) {
-    std::thread::spawn(move || {
-        if let Some(pid) = wait_pid {
+/// 热更新重启时同步等待旧进程退出（最多 10 秒），避免与 single-instance 互斥锁竞态；
+/// 普通冷启动未携带 `--wait-pid` 时直接返回、零阻塞。
+pub fn wait_for_old_instance_if_needed(wait_pid: Option<u32>) {
+    if let Some(pid) = wait_pid {
+        if pid != 0 && pid != std::process::id() {
             wait_for_process_exit(pid, 10_000);
         }
+    }
+}
+
+/// 启动后在后台线程清理 `.old` 与临时残留（热更新后隔 400ms 再重试一次）。
+pub fn spawn_post_update_cleanup(had_wait_pid: bool) {
+    std::thread::spawn(move || {
         cleanup_update_leftovers();
-        // 若旧进程刚释放句柄，再重试一次清理 .old
-        if wait_pid.is_some() {
+        if had_wait_pid {
             std::thread::sleep(Duration::from_millis(400));
             cleanup_update_leftovers();
         }
@@ -1790,5 +1805,20 @@ mod tests {
         assert!(verify_pe_bytes_version(&pe, ParsedVersion(0, 2, 3, 0)).is_ok());
         assert!(verify_pe_bytes_version(&pe, ParsedVersion(0, 2, 4, 0)).is_err());
         assert!(verify_pe_bytes_version(b"<html>login</html>", ParsedVersion(0, 2, 3, 0)).is_err());
+    }
+
+    #[test]
+    fn wait_pid_arg_parsing_works() {
+        assert_eq!(parse_wait_pid_from_iter(["--wait-pid", "12345"]), Some(12345));
+        assert_eq!(parse_wait_pid_from_iter(["--foo", "--wait-pid=67890"]), Some(67890));
+        assert_eq!(parse_wait_pid_from_iter(["--wait-pid", "abc"]), None);
+        assert_eq!(parse_wait_pid_from_iter(["--wait-pid"]), None);
+        assert_eq!(parse_wait_pid_from_iter(["--wait-pid=0"]), Some(0));
+        assert_eq!(parse_wait_pid_from_iter::<[&str; 0], &str>([]), None);
+
+        // 传入 None、0 或当前自身 PID 均应直接返回且不阻塞
+        wait_for_old_instance_if_needed(None);
+        wait_for_old_instance_if_needed(Some(0));
+        wait_for_old_instance_if_needed(Some(std::process::id()));
     }
 }

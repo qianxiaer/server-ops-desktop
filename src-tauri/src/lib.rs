@@ -2314,8 +2314,11 @@ async fn ssh_key_import_legacy_server_keys(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 热更新重启后等旧进程退出并清理 .old / 临时残留（后台线程，不阻塞首屏）
-    updater::spawn_post_update_cleanup(updater::parse_wait_pid_from_args());
+    let wait_pid = updater::parse_wait_pid_from_args();
+    // 热更新重启时须先同步等旧进程退出，再打开 SQLite 与初始化 single-instance，
+    // 避免新进程在旧进程释放单实例锁前被误判为重复启动而退出（普通冷启动零阻塞）
+    updater::wait_for_old_instance_if_needed(wait_pid);
+    updater::spawn_post_update_cleanup(wait_pid.is_some());
     let db = Database::open_default().expect("初始化本地 SQLite 数据库失败");
     let app_state = Arc::new(AppState::new(db));
     let term_manager = Arc::new(TerminalManager::new());
