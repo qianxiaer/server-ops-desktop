@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.2.2
+
+- 修复应用内更新在开启系统代理环境下的网络连接问题：
+  - 为 `reqwest` 启用 `system-proxy` 与 `http2` 特性，自动读取 Windows 注册表系统代理并遵守 `ProxyOverride` 本地绕过规则；
+  - 展开底层网络错误链（`format_error_chain`），清晰展示超时、代理、DNS 或 TLS 具体故障原因。
+- 版本号 0.2.1 → 0.2.2（package.json / Cargo.toml / tauri.conf.json / Cargo.lock 同步）。
+
 ## 0.2.1
 
 - 修复热更新重启与 `tauri-plugin-single-instance` 的并发竞态：

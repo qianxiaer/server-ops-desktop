@@ -1,6 +1,6 @@
 [package]
 name = "server-ops-desktop"
-version = "0.2.1"
+version = "0.2.2"
 description = "轻量零侵入 SSH 服务器监控与自动告警桌面工具"
 authors = ["ServerOps"]
 edition = "2021"
@@ -25,7 +25,7 @@ russh = "0.51"
 russh-sftp = "2.1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 keyring = { version = "3", features = ["windows-native"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "system-proxy", "http2"] }
 url = "2"
 futures-util = "0.3"
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }

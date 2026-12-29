@@ -518,13 +518,33 @@ fn build_http_client(
         .map_err(|e| format!("初始化 HTTP 客户端失败: {}", e))
 }
 
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !parts.iter().any(|p| p == &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(" -> ")
+}
+
 fn format_network_error(prefix: &str, err: &reqwest::Error) -> String {
+    let detail = format_error_chain(err);
     if err.is_timeout() {
-        format!("{}: 网络响应超时（请检查网络后重试）", prefix)
+        format!(
+            "{}: 网络响应超时（请检查网络或代理设置；{}）",
+            prefix, detail
+        )
     } else if err.is_connect() {
-        format!("{}: 无法连接到更新服务器", prefix)
+        format!(
+            "{}: 无法连接到更新服务器（请检查网络或代理设置；{}）",
+            prefix, detail
+        )
     } else {
-        format!("{}: {}", prefix, err)
+        format!("{}: {}", prefix, detail)
     }
 }
 
@@ -686,7 +706,7 @@ async fn fetch_bytes_limited(
         .header(reqwest::header::CACHE_CONTROL, "no-store")
         .send()
         .await
-        .map_err(|e| format!("请求{}失败: {}", what, e))?;
+        .map_err(|e| format_network_error(&format!("请求{}失败", what), &e))?;
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -707,7 +727,7 @@ async fn fetch_bytes_limited(
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("读取{}失败: {}", what, e))?;
+        let chunk = chunk_res.map_err(|e| format_network_error(&format!("读取{}失败", what), &e))?;
         if (buf.len() as u64).saturating_add(chunk.len() as u64) > limit {
             return Err(format!("{}超出大小上限（{} 字节）", what, limit));
         }
@@ -1820,5 +1840,56 @@ mod tests {
         wait_for_old_instance_if_needed(None);
         wait_for_old_instance_if_needed(Some(0));
         wait_for_old_instance_if_needed(Some(std::process::id()));
+    }
+
+    #[test]
+    fn format_error_chain_flattens_nested_sources() {
+        use std::fmt;
+
+        #[derive(Debug)]
+        struct Inner(&'static str);
+        impl fmt::Display for Inner {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Inner {}
+
+        #[derive(Debug)]
+        struct Outer(&'static str, Inner);
+        impl fmt::Display for Outer {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.1)
+            }
+        }
+
+        let err = Outer("request failed", Inner("tcp connect timeout"));
+        assert_eq!(
+            format_error_chain(&err),
+            "request failed -> tcp connect timeout"
+        );
+        // 相同错误文本去重
+        let dup = Outer("same", Inner("same"));
+        assert_eq!(format_error_chain(&dup), "same");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_check_for_updates_via_system_proxy() {
+        let rt = tokio::runtime::Runtime::new().expect("创建 tokio runtime 失败");
+        let res = rt
+            .block_on(check_for_updates())
+            .expect("通过 Windows 系统代理检查更新失败");
+        println!(
+            "live check ok: current={} latest={} tag={} has_update={}",
+            res.current_version, res.latest_version, res.tag_name, res.has_update
+        );
+        assert!(!res.latest_version.is_empty());
+        assert!(res.sha256sums_url.is_some());
     }
 }
