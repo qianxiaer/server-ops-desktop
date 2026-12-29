@@ -1493,6 +1493,74 @@ export const api = {
     call<string>('ssh_key_fix_remote_keypair_perm', { serverId, username, filename }),
   sshKeyImportLegacyServerKeys: () =>
     call<ImportLegacyServerKeysResult>('ssh_key_import_legacy_server_keys'),
+
+  // 检查更新（GitHub Releases 单源，后端会话制 apply）
+  getAppVersion: () => call<string>('get_app_version'),
+  checkForUpdates: () => call<UpdateCheckResult>('check_for_updates'),
+  downloadUpdate: (req: DownloadUpdateRequest) =>
+    call<DownloadedUpdateInfo>('download_update', { req }),
+  cancelUpdateDownload: () => call<void>('cancel_update_download'),
+  applyUpdateAndRestart: (sessionId: string) =>
+    call<void>('apply_update_and_restart', { req: { sessionId } }),
+}
+
+export interface UpdateAssetInfo {
+  name: string
+  size: number
+  sha256?: string | null
+  downloadUrl: string
+  kind: 'portable_exe' | 'installer'
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string
+  latestVersion: string
+  tagName: string
+  releaseName: string
+  notes: string
+  publishedAt?: string | null
+  htmlUrl?: string | null
+  hasUpdate: boolean
+  canHotSwap: boolean
+  writableReason?: string | null
+  preferredAsset?: UpdateAssetInfo | null
+  fallbackInstaller?: UpdateAssetInfo | null
+  sha256sumsUrl?: string | null
+  isDevBuild: boolean
+}
+
+export interface DownloadUpdateRequest {
+  targetVersion: string
+  assetName: string
+  assetKind: string
+  downloadUrl: string
+  expectedSha256?: string | null
+  sha256sumsUrl: string
+  expectedSize: number
+}
+
+export interface DownloadedUpdateInfo {
+  sessionId: string
+  targetVersion: string
+  assetName: string
+  assetKind: string
+  sha256: string
+  size: number
+}
+
+export interface UpdateProgressEvent {
+  stage: 'fetching_sums' | 'downloading' | 'verifying' | 'ready'
+  downloaded: number
+  total: number
+  percent: number
+  speedBps: number
+}
+
+export async function subscribeUpdateProgress(
+  onProgress: (p: UpdateProgressEvent) => void
+): Promise<UnlistenFn | null> {
+  if (!isTauriEnv()) return null
+  return listen<UpdateProgressEvent>('update://progress', (e) => onProgress(e.payload))
 }
 
 export interface SshKeyItem {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { Activity, Bell, Box, Database, FolderOpen, GitBranch, KeyRound, Layers, Network, Server, Shield, Terminal, Wrench } from 'lucide-vue-next'
+import { Activity, Bell, Box, Database, FolderOpen, GitBranch, KeyRound, Layers, Network, RefreshCw, Server, Shield, Terminal, Wrench } from 'lucide-vue-next'
 import type { AlertEvent, NodeRuntimeState, ServerConfig } from './api/tauri'
 import { api, isTauriEnv, subscribeEvents } from './api/tauri'
 import DashboardView from './views/DashboardView.vue'
@@ -15,6 +15,7 @@ import RabbitmqView from './views/RabbitmqView.vue'
 import PortsView from './views/PortsView.vue'
 import AlertsView from './views/AlertsView.vue'
 import OpsView from './views/OpsView.vue'
+import UpdateCenter from './components/UpdateCenter.vue'
 
 type NavTab = 'dashboard' | 'servers' | 'ssh_keys' | 'files' | 'terminal' | 'docker' | 'database' | 'gitea' | 'rabbitmq' | 'ports' | 'alerts' | 'ops'
 
@@ -44,6 +45,8 @@ watch(
   },
   { immediate: true }
 )
+const updateCenterRef = ref<InstanceType<typeof UpdateCenter> | null>(null)
+const appVersion = ref('')
 const servers = ref<ServerConfig[]>([])
 const runtimes = ref<Record<number, NodeRuntimeState>>({})
 const events = ref<AlertEvent[]>([])
@@ -118,6 +121,9 @@ function openFiles(serverId: number, path: string) {
 }
 
 onMounted(async () => {
+  if (inTauri) {
+    api.getAppVersion().then((v) => (appVersion.value = v)).catch(() => undefined)
+  }
   await loadInitial()
   unlisteners = await subscribeEvents(
     (state) => {
@@ -185,6 +191,16 @@ onUnmounted(() => {
       </nav>
 
       <div class="sidebar-foot">
+        <button
+          v-if="inTauri"
+          class="update-btn"
+          :disabled="updateCenterRef?.checking"
+          @click="updateCenterRef?.check(true)"
+        >
+          <RefreshCw :size="13" :class="{ spinning: updateCenterRef?.checking }" />
+          <span>检查更新</span>
+          <span v-if="appVersion" class="app-version">v{{ appVersion }}</span>
+        </button>
         <div class="shield-note">
           <Shield :size="13" style="color: var(--ok); flex-shrink: 0" />
           <span>安全策略交由宝塔接管</span>
@@ -194,6 +210,7 @@ onUnmounted(() => {
     </aside>
 
     <main class="main-area" :class="{ 'main-area-terminal': activeTab === 'terminal' }">
+      <UpdateCenter ref="updateCenterRef" />
       <DashboardView
         v-if="visitedTabs.dashboard"
         v-show="activeTab === 'dashboard'"
@@ -385,6 +402,40 @@ onUnmounted(() => {
   gap: 6px;
   font-size: 11.5px;
   color: var(--text-secondary);
+}
+.update-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.update-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.update-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.app-version {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.spinning {
+  animation: spin 1s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 .preview-warn {
   font-size: 11px;
