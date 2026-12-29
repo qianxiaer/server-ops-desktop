@@ -1,0 +1,289 @@
+# ServerOps 发版：推 vX.Y.Z Tag 触发，构建 Windows 便携版 + NSIS 安装包，
+# 生成 SHA256SUMS.txt 与 latest.json 后发布到 GitHub Releases。
+# 应用内更新（src-tauri/src/updater）只认这套资产：
+#   server-ops-desktop.exe / ServerOps_<版本>_x64-setup.exe / SHA256SUMS.txt / latest.json
+# workflow_dispatch 仅允许幂等重跑已有 Tag，禁止重跑旧 Tag 降级 latest。
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要幂等重跑发版的已有 Tag（如 v0.2.0），不得低于现有最新 Release"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: 解析并校验 Tag
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw "Tag 格式必须是 vX.Y.Z，实际: $tag" }
+          $ver = $Matches[1]
+          "VERSION=$ver" >> $env:GITHUB_ENV
+          "TAG=$tag" >> $env:GITHUB_ENV
+          Write-Host "本次发版: $tag"
+
+      - name: 禁止重跑旧 Tag 降级（fail-closed）
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 已有更新的正式 Release 时，拒绝用旧 Tag 重新发版，
+          # 否则 releases/latest 会被旧版 latest.json 顶掉，客户端被降级。
+          # 查询失败（网络/鉴权等）必须中止，不能当作「尚无 Release」放行；
+          # 只有明确 404 才算确实没有最新 Release。
+          $PSNativeCommandUseErrorActionPreference = $false
+          $errFile = [IO.Path]::GetTempFileName()
+          try {
+            $latest = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>$errFile
+            $code = $LASTEXITCODE
+            $err = Get-Content $errFile -Raw -Encoding utf8 -ErrorAction SilentlyContinue
+          } finally {
+            Remove-Item $errFile -Force -ErrorAction SilentlyContinue
+          }
+          if ($code -eq 0) {
+            if (-not $latest) { throw "查询最新 Release 返回空结果，中止发版（fail-closed）" }
+            $latest = "$latest".Trim()
+            if ($latest -notmatch '^v\d+\.\d+\.\d+(\.\d+)?$') { throw "现有最新 Release Tag 格式异常: $latest，中止发版" }
+            $latestVer = [version]($latest -replace '^v', '')
+            $thisVer = [version]$env:VERSION
+            if ($latestVer -gt $thisVer) {
+              throw "已存在更新的 Release $latest，拒绝重跑旧 Tag $env:TAG 降级发版"
+            }
+            Write-Host "现有最新 Release: $latest，本次: $env:TAG，允许发布"
+          } elseif ($err -match '404|Not Found') {
+            Write-Host "尚无正式 Release，首次发版"
+          } else {
+            throw "查询最新 Release 失败，中止发版（fail-closed）: $err"
+          }
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: 校验 Tag 与版本号一致
+        shell: pwsh
+        run: |
+          $ver = $env:VERSION
+          $pkg = (Get-Content package.json -Raw -Encoding utf8 | ConvertFrom-Json).version
+          $tauri = (Get-Content src-tauri/tauri.conf.json -Raw -Encoding utf8 | ConvertFrom-Json).version
+          $cargoTxt = Get-Content src-tauri/Cargo.toml -Raw -Encoding utf8
+          if ($cargoTxt -notmatch '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') { throw "Cargo.toml 未找到 package version" }
+          $cargo = $Matches[1]
+          $lockTxt = Get-Content src-tauri/Cargo.lock -Raw -Encoding utf8
+          if ($lockTxt -notmatch '(?ms)\[\[package\]\]\s+name = "server-ops-desktop"\s+version = "([^"]+)"') { throw "Cargo.lock 未找到 server-ops-desktop 包" }
+          $lock = $Matches[1]
+          foreach ($pair in @(@('package.json', $pkg), @('tauri.conf.json', $tauri), @('Cargo.toml', $cargo), @('Cargo.lock', $lock))) {
+            if ($pair[1] -ne $ver) { throw "$($pair[0]) 版本 $($pair[1]) 与 Tag $env:TAG 不一致，先 bump 版本再打 Tag" }
+          }
+          Write-Host "版本校验通过: $env:TAG"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: 补齐图标（GitHub 上缺图标二进制时生成占位图）
+        shell: pwsh
+        run: |
+          # 迁移时 src-tauri/icons/ 图标未推 GitHub。
+          # 已补传真实图标则直接用真实图标；缺失时生成占位图保证能打包。
+          node scripts/gen-icons.mjs
+          if ($LASTEXITCODE -ne 0) { throw "gen-icons 失败" }
+          foreach ($f in @('32x32.png', '128x128.png', 'icon.png', 'icon.ico')) {
+            if (-not (Test-Path "src-tauri/icons/$f")) { throw "图标缺失: src-tauri/icons/$f" }
+          }
+
+      - name: 安装前端依赖并构建
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "pnpm install 失败" }
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { throw "pnpm build 失败" }
+
+      - name: 构建 Tauri（NSIS 安装包）
+        shell: pwsh
+        run: |
+          pnpm tauri build --bundles nsis
+          if ($LASTEXITCODE -ne 0) { throw "tauri build 失败" }
+
+      - name: 精确匹配产物并校验 PE 版本
+        shell: pwsh
+        run: |
+          $ver = $env:VERSION
+          New-Item -ItemType Directory -Force dist-release | Out-Null
+
+          # 便携版：target/release 根目录必须恰好一个 exe，不许靠通配符乱捡
+          $exes = @(Get-ChildItem src-tauri/target/release/*.exe -File)
+          if ($exes.Count -ne 1) {
+            throw "target/release 根目录 exe 数量应为 1，实际 $($exes.Count): $($exes.Name -join ', ')"
+          }
+          Copy-Item $exes[0].FullName dist-release/server-ops-desktop.exe
+
+          # 安装包：精确文件名匹配
+          $setupName = "ServerOps_${ver}_x64-setup.exe"
+          $setup = "src-tauri/target/release/bundle/nsis/$setupName"
+          if (-not (Test-Path $setup)) {
+            $found = (Get-ChildItem src-tauri/target/release/bundle/nsis -ErrorAction SilentlyContinue).Name -join ', '
+            throw "未找到预期安装包 $setupName，nsis 目录实际有: $found"
+          }
+          Copy-Item $setup "dist-release/$setupName"
+
+          # PE 内嵌版本号必须等于目标版本（客户端下载后也会再验一遍）。
+          # FileVersion 可能是 X.Y.Z 或 X.Y.Z.0，统一补齐四段后比较，
+          # 与客户端 VS_FIXEDFILEINFO 的四段数值校验口径一致。
+          function Normalize-Version([string]$v) {
+            $parts = @($v.Trim().Split('.') | ForEach-Object { [int]$_ })
+            while ($parts.Count -lt 4) { $parts += 0 }
+            return ($parts -join '.')
+          }
+          foreach ($name in @('server-ops-desktop.exe', $setupName)) {
+            $fv = (Get-Item "dist-release/$name").VersionInfo.FileVersion
+            if (-not $fv) { throw "$name 缺少 PE FileVersion，拒绝发布" }
+            if ((Normalize-Version $fv) -ne (Normalize-Version $ver)) {
+              throw "$name 的 PE FileVersion 是 $fv，期望 $ver（或 $ver.0），拒绝发布错版产物"
+            }
+            Write-Host "PE 版本校验通过: $name = $fv"
+          }
+
+      - name: 生成 SHA256SUMS.txt 与 latest.json
+        shell: pwsh
+        run: |
+          $ver = $env:VERSION
+          $tag = $env:TAG
+          $setupName = "ServerOps_${ver}_x64-setup.exe"
+          $names = @('server-ops-desktop.exe', $setupName)
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+
+          $sums = foreach ($name in $names) {
+            $hash = (Get-FileHash "dist-release/$name" -Algorithm SHA256).Hash.ToLower()
+            "$hash  $name"
+          }
+          # LF 换行、无 BOM，客户端解析器按行读取
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist-release/SHA256SUMS.txt'), ($sums -join "`n") + "`n", $utf8)
+
+          # 更新说明取 CHANGELOG.md 中本版本小节（标题 ## X.Y.Z 或 ## vX.Y.Z）
+          $changelog = Get-Content CHANGELOG.md -Raw -Encoding utf8
+          $notes = "ServerOps $tag"
+          if ($changelog -match "(?ms)^##\s+v?$([regex]::Escape($ver))\s*\r?\n(.*?)(?=^##\s|\z)") {
+            $notes = $Matches[1].Trim()
+          }
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist-release/release-notes.md'), $notes + "`n", $utf8)
+
+          # latest.json 结构与客户端 ReleaseManifest 对齐；assets 列便携版、
+          # 安装包与 SHA256SUMS.txt，latest.json 本身作为第四个资产上传、
+          # 不自引用进清单。
+          $assets = foreach ($name in @($names + 'SHA256SUMS.txt')) {
+            $item = Get-Item "dist-release/$name"
+            [ordered]@{
+              name = $name
+              size = $item.Length
+              sha256 = (Get-FileHash $item.FullName -Algorithm SHA256).Hash.ToLower()
+              browser_download_url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/$name"
+            }
+          }
+          $manifest = [ordered]@{
+            tag_name = $tag
+            name = "ServerOps $tag"
+            body = $notes
+            draft = $false
+            prerelease = $false
+            published_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            html_url = "https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag"
+            assets = @($assets)
+          }
+          $json = $manifest | ConvertTo-Json -Depth 5
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist-release/latest.json'), $json + "`n", $utf8)
+          Get-Content dist-release/SHA256SUMS.txt -Encoding utf8
+          Get-Content dist-release/latest.json -Encoding utf8
+
+      - name: 发布到 GitHub Releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tag = $env:TAG
+          $setupName = "ServerOps_$($env:VERSION)_x64-setup.exe"
+          $files = @(
+            'dist-release/server-ops-desktop.exe',
+            "dist-release/$setupName",
+            'dist-release/SHA256SUMS.txt',
+            'dist-release/latest.json'
+          )
+          # 先区分 Release 是否存在：查询失败不能当作不存在去新建（fail-closed）
+          $errFile = [IO.Path]::GetTempFileName()
+          try {
+            gh release view $tag > $null 2>$errFile
+            $code = $LASTEXITCODE
+            $err = Get-Content $errFile -Raw -Encoding utf8 -ErrorAction SilentlyContinue
+          } finally {
+            Remove-Item $errFile -Force -ErrorAction SilentlyContinue
+          }
+          if ($code -ne 0 -and $err -notmatch 'not found|404') {
+            throw "查询 Release $tag 失败，中止发布（fail-closed）: $err"
+          }
+          if ($code -eq 0) {
+            # 同 Tag 重跑（修发版失败）：覆盖资产并刷新说明，版本不变不构成降级
+            gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -ne 0) { throw "覆盖上传 Release 资产失败" }
+            gh release edit $tag --title "ServerOps $tag" --notes-file dist-release/release-notes.md --draft=false --prerelease=false --latest
+            if ($LASTEXITCODE -ne 0) { throw "更新 Release 说明失败" }
+          } else {
+            gh release create $tag @files --title "ServerOps $tag" --notes-file dist-release/release-notes.md --verify-tag --latest
+            if ($LASTEXITCODE -ne 0) { throw "发布 Release 失败" }
+          }
+          Write-Host "已发布: https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag"
+
+      - name: 匿名自检 latest.json 入口
+        shell: pwsh
+        run: |
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json"
+          $data = $null
+          foreach ($i in 1..5) {
+            try {
+              $resp = Invoke-WebRequest -Uri $url -Headers @{ 'Cache-Control' = 'no-store' } -UseBasicParsing
+              $data = $resp.Content | ConvertFrom-Json
+              break
+            } catch {
+              if ($i -eq 5) { throw "匿名拉取 latest.json 失败: $_" }
+              Start-Sleep -Seconds 5
+            }
+          }
+          $names = @($data.assets | ForEach-Object { $_.name })
+          Write-Host "latest.json tag=$($data.tag_name) assets=$($names -join ', ')"
+          $setupName = "ServerOps_$($env:VERSION)_x64-setup.exe"
+          foreach ($required in @('server-ops-desktop.exe', $setupName, 'SHA256SUMS.txt')) {
+            if ($names -notcontains $required) { throw "latest.json 缺少资产 $required" }
+          }
+          if ($data.tag_name -ne $env:TAG) { throw "latest.json tag $($data.tag_name) 与本次 $env:TAG 不一致" }

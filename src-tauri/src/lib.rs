@@ -13,6 +13,7 @@ mod secret;
 mod ssh;
 mod ssh_keys;
 mod terminal;
+mod updater;
 mod window_state;
 
 use std::sync::Arc;
@@ -2313,6 +2314,8 @@ async fn ssh_key_import_legacy_server_keys(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 热更新重启后等旧进程退出并清理 .old / 临时残留（后台线程，不阻塞首屏）
+    updater::spawn_post_update_cleanup(updater::parse_wait_pid_from_args());
     let db = Database::open_default().expect("初始化本地 SQLite 数据库失败");
     let app_state = Arc::new(AppState::new(db));
     let term_manager = Arc::new(TerminalManager::new());
@@ -2335,6 +2338,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(app_state.clone())
         .manage(term_manager.clone())
+        .manage(updater::UpdaterState::default())
         .setup(move |app| {
             if let Some(win) = app.get_webview_window("main") {
                 win_state_setup.apply_to_window(&win);
@@ -2574,6 +2578,11 @@ pub fn run() {
             ssh_key_delete_remote_keypair,
             ssh_key_fix_remote_keypair_perm,
             ssh_key_import_legacy_server_keys,
+            updater::get_app_version,
+            updater::check_for_updates,
+            updater::download_update,
+            updater::cancel_update_download,
+            updater::apply_update_and_restart,
         ])
         .run(tauri::generate_context!())
         .expect("启动 ServerOps 桌面应用失败");
