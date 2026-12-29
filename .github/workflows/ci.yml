@@ -1,0 +1,52 @@
+# ServerOps CI：前端构建 + Rust 检查与更新逻辑纯函数测试（Windows，与发版同环境）。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: 补齐图标（缺失时生成占位图，已有真实图标不覆盖）
+        shell: pwsh
+        run: node scripts/gen-icons.mjs
+      - name: 前端构建
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "pnpm install 失败" }
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { throw "pnpm build 失败" }
+      - name: Rust 检查
+        shell: pwsh
+        working-directory: src-tauri
+        run: cargo check --locked
+      - name: 更新逻辑纯函数测试
+        shell: pwsh
+        working-directory: src-tauri
+        run: 'cargo test --locked --lib updater::'
