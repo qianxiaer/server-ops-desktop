@@ -269,21 +269,29 @@ jobs:
         shell: pwsh
         run: |
           $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json"
-          $data = $null
+          $setupName = "ServerOps_$($env:VERSION)_x64-setup.exe"
+          $requiredList = @('server-ops-desktop.exe', $setupName, 'SHA256SUMS.txt')
           foreach ($i in 1..5) {
             try {
               $resp = Invoke-WebRequest -Uri $url -Headers @{ 'Cache-Control' = 'no-store' } -UseBasicParsing
-              $data = $resp.Content | ConvertFrom-Json
+              # GitHub 对 latest.json 返回 application/octet-stream，pwsh 下 $resp.Content 为 byte[]，须先按 UTF-8 解码
+              $raw = if ($resp.Content -is [byte[]]) {
+                [System.Text.Encoding]::UTF8.GetString($resp.Content)
+              } else {
+                [string]$resp.Content
+              }
+              $data = $raw | ConvertFrom-Json
+              $names = @($data.assets | ForEach-Object { $_.name })
+              if ($data.tag_name -ne $env:TAG) {
+                throw "latest.json tag $($data.tag_name) 与本次 $env:TAG 不一致"
+              }
+              foreach ($required in $requiredList) {
+                if ($names -notcontains $required) { throw "latest.json 缺少资产 $required" }
+              }
+              Write-Host "latest.json tag=$($data.tag_name) assets=$($names -join ', ')"
               break
             } catch {
-              if ($i -eq 5) { throw "匿名拉取 latest.json 失败: $_" }
+              if ($i -eq 5) { throw "匿名自检 latest.json 失败: $_" }
               Start-Sleep -Seconds 5
             }
           }
-          $names = @($data.assets | ForEach-Object { $_.name })
-          Write-Host "latest.json tag=$($data.tag_name) assets=$($names -join ', ')"
-          $setupName = "ServerOps_$($env:VERSION)_x64-setup.exe"
-          foreach ($required in @('server-ops-desktop.exe', $setupName, 'SHA256SUMS.txt')) {
-            if ($names -notcontains $required) { throw "latest.json 缺少资产 $required" }
-          }
-          if ($data.tag_name -ne $env:TAG) { throw "latest.json tag $($data.tag_name) 与本次 $env:TAG 不一致" }
