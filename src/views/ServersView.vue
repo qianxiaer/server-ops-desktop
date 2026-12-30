@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { open, save } from '@tauri-apps/plugin-dialog'
-import { Copy, Download, Edit3, FolderOpen, KeyRound, MoreHorizontal, Plus, ShieldAlert, Terminal, Trash2, Upload } from 'lucide-vue-next'
+import { ArrowRight, Bell, Copy, Download, Edit3, FolderOpen, KeyRound, MoreHorizontal, Plus, ShieldAlert, Terminal, Trash2, Upload, X } from 'lucide-vue-next'
 import type {
   BaotaTestResult,
-  GiteaTestResult,
   NodeRuntimeState,
   RmqTestResult,
   ServerConfig,
@@ -15,19 +14,21 @@ import type {
 } from '../api/tauri'
 import { api, isTauriEnv } from '../api/tauri'
 import ContextMenu, { menuAnchorFromEvent, type ContextMenuItem } from '../components/ContextMenu.vue'
+import { ALL_SERVER_MENU_KEYS, BASIC_SERVER_MENU_KEYS, SERVER_MENU_ITEMS } from '../constants/serverMenus'
 import { copyToClipboard } from '../utils/clipboard'
 import { statusLabel } from '../utils/format'
 
-defineProps<{
+const props = defineProps<{
   servers: ServerConfig[]
   runtimes: Record<number, NodeRuntimeState>
 }>()
 
 const emit = defineEmits<{
   (e: 'changed'): void
+  (e: 'enter-server', serverId: number): void
   (e: 'open-terminal', serverId: number): void
   (e: 'open-files', serverId: number, path: string): void
-  (e: 'navigate', tab: 'ssh_keys'): void
+  (e: 'navigate', tab: 'ssh_keys' | 'alerts'): void
 }>()
 
 const sshKeys = ref<SshKeyItem[]>([])
@@ -48,8 +49,6 @@ const testing = ref(false)
 const testResult = ref<SshTestResult | null>(null)
 const testingBt = ref(false)
 const btTestResult = ref<BaotaTestResult | null>(null)
-const testingGitea = ref(false)
-const giteaTestResult = ref<GiteaTestResult | null>(null)
 const testingRmq = ref(false)
 const rmqTestResult = ref<RmqTestResult | null>(null)
 const formError = ref('')
@@ -87,37 +86,73 @@ function defaultForm(): ServerInput {
     btViaSshTunnel: true,
     btApiEnabled: false,
     btApiKey: '',
-    giteaEnabled: false,
-    giteaUrl: 'http://127.0.0.1:3000',
-    giteaViaSshTunnel: true,
-    giteaDeployHint: '',
-    giteaToken: '',
     rmqEnabled: false,
     rmqUrl: 'http://127.0.0.1:15672',
     rmqViaSshTunnel: true,
     rmqUsername: '',
     rmqDeployHint: '',
     rmqPassword: '',
+    tags: [],
+    enabledMenus: null,
   }
 }
 
 const form = ref<ServerInput>(defaultForm())
+const tagDraft = ref('')
+const customizeMenus = ref(false)
+const menuSelection = ref<string[]>([...ALL_SERVER_MENU_KEYS])
+
+const allExistingTags = computed(() => {
+  const set = new Set<string>()
+  for (const s of props.servers) {
+    for (const t of s.tags ?? []) {
+      if (t.trim()) set.add(t.trim())
+    }
+  }
+  return Array.from(set).sort()
+})
+
+function addFormTag(raw?: string) {
+  const val = (raw ?? tagDraft.value).replace(/[,，]/g, '').trim().slice(0, 24)
+  if (!val) return
+  if (!form.value.tags.some((t) => t.toLowerCase() === val.toLowerCase())) {
+    if (form.value.tags.length < 12) {
+      form.value.tags.push(val)
+    }
+  }
+  if (!raw) tagDraft.value = ''
+}
+
+function removeFormTag(tag: string) {
+  form.value.tags = form.value.tags.filter((t) => t !== tag)
+}
+
+function toggleFormMenu(key: string) {
+  if (key === 'overview') return
+  if (menuSelection.value.includes(key)) {
+    menuSelection.value = menuSelection.value.filter((k) => k !== key)
+  } else {
+    menuSelection.value = ALL_SERVER_MENU_KEYS.filter(
+      (k) => k === key || menuSelection.value.includes(k)
+    )
+  }
+}
 const editingHasSecret = ref(false)
 const editingHasBtKey = ref(false)
-const editingHasGiteaToken = ref(false)
 const editingHasRmqPassword = ref(false)
 
 function openAdd() {
   form.value = defaultForm()
+  tagDraft.value = ''
+  customizeMenus.value = false
+  menuSelection.value = [...ALL_SERVER_MENU_KEYS]
   keySourceMode.value = 'vault'
   void loadSshKeys()
   editingHasSecret.value = false
   editingHasBtKey.value = false
-  editingHasGiteaToken.value = false
   editingHasRmqPassword.value = false
   testResult.value = null
   btTestResult.value = null
-  giteaTestResult.value = null
   rmqTestResult.value = null
   formError.value = ''
   showModal.value = true
@@ -147,27 +182,27 @@ function openEdit(srv: ServerConfig) {
     btViaSshTunnel: srv.btViaSshTunnel,
     btApiEnabled: srv.btApiEnabled,
     btApiKey: '',
-    giteaEnabled: srv.giteaEnabled,
-    giteaUrl: srv.giteaUrl || 'http://127.0.0.1:3000',
-    giteaViaSshTunnel: srv.giteaViaSshTunnel,
-    giteaDeployHint: srv.giteaDeployHint || '',
-    giteaToken: '',
     rmqEnabled: srv.rmqEnabled,
     rmqUrl: srv.rmqUrl || 'http://127.0.0.1:15672',
     rmqViaSshTunnel: srv.rmqViaSshTunnel,
     rmqUsername: srv.rmqUsername || '',
     rmqDeployHint: srv.rmqDeployHint || '',
     rmqPassword: '',
+    tags: [...(srv.tags ?? [])],
+    enabledMenus: srv.enabledMenus ? [...srv.enabledMenus] : null,
   }
+  tagDraft.value = ''
+  customizeMenus.value = Array.isArray(srv.enabledMenus)
+  menuSelection.value = Array.isArray(srv.enabledMenus)
+    ? ALL_SERVER_MENU_KEYS.filter((k) => k === 'overview' || srv.enabledMenus!.includes(k))
+    : [...ALL_SERVER_MENU_KEYS]
   editingHasSecret.value = srv.hasSavedSecret
   editingHasBtKey.value = srv.hasSavedBtKey
-  editingHasGiteaToken.value = srv.hasSavedGiteaToken
   editingHasRmqPassword.value = srv.hasSavedRmqPassword
   keySourceMode.value = srv.sshKeyId ? 'vault' : srv.authType === 'key' && srv.keyPath ? 'file' : 'vault'
   void loadSshKeys()
   testResult.value = null
   btTestResult.value = null
-  giteaTestResult.value = null
   rmqTestResult.value = null
   formError.value = ''
   showModal.value = true
@@ -201,7 +236,6 @@ async function runTest() {
           : form.value.keyPath,
       secret: form.value.secret ? form.value.secret : null,
       btApiKey: form.value.btApiKey ? form.value.btApiKey : null,
-      giteaToken: form.value.giteaToken ? form.value.giteaToken : null,
       rmqPassword: form.value.rmqPassword ? form.value.rmqPassword : null,
     }
     testResult.value = await api.testServerConnection(payload)
@@ -240,33 +274,6 @@ async function runRmqTest() {
   }
 }
 
-async function runGiteaTest() {
-  if (!form.value.id) return
-  giteaTestResult.value = null
-  testingGitea.value = true
-  try {
-    giteaTestResult.value = await api.giteaTestConnection(
-      form.value.id,
-      form.value.giteaUrl,
-      form.value.giteaViaSshTunnel,
-      form.value.giteaToken ? form.value.giteaToken : null
-    )
-  } catch (e) {
-    giteaTestResult.value = {
-      ok: false,
-      message: String(e),
-      version: '',
-      username: '',
-      fullName: '',
-      email: '',
-      isAdmin: false,
-      latencyMs: 0,
-    }
-  } finally {
-    testingGitea.value = false
-  }
-}
-
 async function runBtTest() {
   if (!form.value.id) return
   btTestResult.value = null
@@ -293,6 +300,9 @@ async function submitForm() {
   }
   saving.value = true
   try {
+    if (tagDraft.value.trim()) {
+      addFormTag()
+    }
     const payload: ServerInput = {
       ...form.value,
       sshKeyId:
@@ -305,8 +315,11 @@ async function submitForm() {
           : form.value.keyPath,
       secret: form.value.secret ? form.value.secret : null,
       btApiKey: form.value.btApiKey ? form.value.btApiKey : null,
-      giteaToken: form.value.giteaToken ? form.value.giteaToken : null,
       rmqPassword: form.value.rmqPassword ? form.value.rmqPassword : null,
+      tags: [...form.value.tags],
+      enabledMenus: customizeMenus.value
+        ? ALL_SERVER_MENU_KEYS.filter((k) => k === 'overview' || menuSelection.value.includes(k))
+        : null,
     }
     await api.saveServer(payload)
     showModal.value = false
@@ -406,6 +419,11 @@ function openServerMenu(srv: ServerConfig, ev: MouseEvent, fromButton = false) {
   const addr = `${srv.username}@${srv.host}:${srv.port}`
   const items: ContextMenuItem[] = [
     {
+      label: '进入服务器管理',
+      icon: ArrowRight,
+      action: () => emit('enter-server', srv.id),
+    },
+    {
       label: '打开 SSH 终端',
       icon: Terminal,
       action: () => emit('open-terminal', srv.id),
@@ -452,6 +470,8 @@ function openServerMenu(srv: ServerConfig, ev: MouseEvent, fromButton = false) {
         </div>
       </div>
       <div class="toolbar-actions">
+        <button class="btn" @click="emit('navigate', 'ssh_keys')"><KeyRound :size="14" /> SSH 密钥库</button>
+        <button class="btn" @click="emit('navigate', 'alerts')"><Bell :size="14" /> 告警中心</button>
         <button class="btn" @click="scanSshConfig"><FolderOpen :size="14" /> 导入 ~/.ssh/config</button>
         <button class="btn" @click="openImportJson"><Upload :size="14" /> 导入 JSON</button>
         <button class="btn" @click="openExport"><Download :size="14" /> 导出配置</button>
@@ -468,9 +488,10 @@ function openServerMenu(srv: ServerConfig, ev: MouseEvent, fromButton = false) {
       <table class="srv-table">
         <thead>
           <tr>
-            <th>名称 / 分组</th>
+            <th>名称 / 标签</th>
             <th>连接地址</th>
             <th>认证方式</th>
+            <th>专属菜单</th>
             <th>采集周期</th>
             <th>主机指纹 (TOFU)</th>
             <th>运行状态</th>
@@ -479,12 +500,15 @@ function openServerMenu(srv: ServerConfig, ev: MouseEvent, fromButton = false) {
         </thead>
         <tbody>
           <tr v-if="servers.length === 0">
-            <td colspan="7" class="empty-cell">暂无配置，点击右上角「添加服务器」或「导入 ~/.ssh/config」。</td>
+            <td colspan="8" class="empty-cell">暂无配置，点击右上角「添加服务器」或「导入 ~/.ssh/config」。</td>
           </tr>
           <tr v-for="srv in servers" :key="srv.id" @contextmenu.prevent="openServerMenu(srv, $event)">
             <td>
-              <div class="srv-name">{{ srv.name }}</div>
+              <div class="srv-name srv-name-link" @click="emit('enter-server', srv.id)">{{ srv.name }}</div>
               <div class="srv-sub">{{ srv.groupName }} {{ srv.remark ? `· ${srv.remark}` : '' }}</div>
+              <div v-if="srv.tags && srv.tags.length > 0" class="srv-tags-inline">
+                <span v-for="t in srv.tags" :key="t" class="tag-pill-sm">{{ t }}</span>
+              </div>
             </td>
             <td class="mono">{{ srv.username }}@{{ srv.host }}:{{ srv.port }}</td>
             <td>
@@ -499,6 +523,11 @@ function openServerMenu(srv: ServerConfig, ev: MouseEvent, fromButton = false) {
                 </template>
               </span>
             </td>
+            <td>
+              <span class="badge badge-muted tabular">
+                {{ srv.enabledMenus ? `${srv.enabledMenus.length} 项定制` : '全部菜单' }}
+              </span>
+            </td>
             <td class="tabular">{{ srv.pollIntervalSec }}s</td>
             <td class="mono fp-cell">
               <span v-if="srv.hostFingerprint">{{ srv.hostFingerprint.slice(0, 22) }}...</span>
@@ -511,6 +540,9 @@ function openServerMenu(srv: ServerConfig, ev: MouseEvent, fromButton = false) {
             </td>
             <td style="text-align: right">
               <div class="row-actions">
+                <button class="btn btn-sm btn-primary" title="进入该服务器管理工作区" @click="emit('enter-server', srv.id)">
+                  进入 <ArrowRight :size="12" />
+                </button>
                 <button class="btn btn-sm" title="编辑" @click="openEdit(srv)">编辑</button>
                 <button
                   class="btn btn-sm"
@@ -719,54 +751,6 @@ function openServerMenu(srv: ServerConfig, ev: MouseEvent, fromButton = false) {
           <div class="bt-section">
             <div class="bt-head">
               <label class="chk">
-                <input v-model="form.giteaEnabled" type="checkbox" />
-                <span><strong>启用 Gitea 接管联动（可选）</strong></span>
-              </label>
-              <button
-                v-if="form.id && form.giteaEnabled"
-                class="btn btn-sm"
-                type="button"
-                :disabled="testingGitea"
-                @click="runGiteaTest"
-              >
-                {{ testingGitea ? '测试中...' : '测试 Gitea API 连通' }}
-              </button>
-            </div>
-            <div v-if="form.giteaEnabled" class="bt-fields">
-              <div class="form-grid">
-                <label>
-                  <span>Gitea 访问地址</span>
-                  <input v-model="form.giteaUrl" class="mono" placeholder="http://127.0.0.1:3000 或 https://git.example.com" />
-                </label>
-                <label>
-                  <span>Access Token（可选，运维/备份免 Token）</span>
-                  <input
-                    v-model="form.giteaToken"
-                    type="password"
-                    :placeholder="editingHasGiteaToken ? '已保存（留空保持不变）' : '在 Gitea 设置 -> 应用 -> 生成 Token'"
-                  />
-                </label>
-              </div>
-              <div class="form-grid">
-                <label>
-                  <span>部署名称提示（可选，留空自动探测）</span>
-                  <input v-model="form.giteaDeployHint" class="mono" placeholder="如容器名 gitea 或服务名 gitea.service" />
-                </label>
-                <label class="chk" style="align-self: end; padding-bottom: 6px">
-                  <input v-model="form.giteaViaSshTunnel" type="checkbox" />
-                  <span>通过 SSH 本地回环隧道访问（推荐）</span>
-                </label>
-              </div>
-              <div v-if="giteaTestResult" class="test-box" :class="giteaTestResult.ok ? 'test-ok' : 'test-fail'">
-                <div><strong>{{ giteaTestResult.ok ? 'Gitea API 连通成功' : 'Gitea API 连通失败' }}</strong></div>
-                <div>{{ giteaTestResult.message }}</div>
-              </div>
-            </div>
-          </div>
-
-          <div class="bt-section">
-            <div class="bt-head">
-              <label class="chk">
                 <input v-model="form.rmqEnabled" type="checkbox" />
                 <span><strong>启用 RabbitMQ 接管联动（可选）</strong></span>
               </label>
@@ -813,6 +797,73 @@ function openServerMenu(srv: ServerConfig, ev: MouseEvent, fromButton = false) {
                 <div><strong>{{ rmqTestResult.ok ? 'RabbitMQ API 连通成功' : 'RabbitMQ API 连通失败' }}</strong></div>
                 <div>{{ rmqTestResult.message }}</div>
               </div>
+            </div>
+          </div>
+
+          <div class="bt-section">
+            <div class="bt-head">
+              <strong>服务器标签（用于监控总览筛选分组）</strong>
+            </div>
+            <div class="tag-editor-row">
+              <input
+                v-model="tagDraft"
+                placeholder="输入标签后按回车添加（如：生产、宝塔、华东）"
+                @keydown.enter.prevent="addFormTag()"
+                @keydown.,.prevent="addFormTag()"
+              />
+              <button class="btn btn-sm" type="button" @click="addFormTag()">添加</button>
+            </div>
+            <div v-if="form.tags.length > 0" class="srv-tags-inline">
+              <span v-for="t in form.tags" :key="t" class="tag-pill-sm tag-pill-edit">
+                {{ t }}
+                <button type="button" class="tag-rm-btn" @click="removeFormTag(t)">
+                  <X :size="10" />
+                </button>
+              </span>
+            </div>
+            <div v-if="allExistingTags.length > 0" class="srv-tags-inline">
+              <span class="srv-sub">常用标签：</span>
+              <button
+                v-for="t in allExistingTags"
+                :key="t"
+                type="button"
+                class="tag-suggest-btn"
+                @click="addFormTag(t)"
+              >
+                + {{ t }}
+              </button>
+            </div>
+          </div>
+
+          <div class="bt-section">
+            <div class="bt-head">
+              <label class="chk">
+                <input v-model="customizeMenus" type="checkbox" />
+                <span><strong>定制该服务器专属功能菜单（按需隐藏未装组件）</strong></span>
+              </label>
+              <div v-if="customizeMenus" style="display: flex; gap: 6px">
+                <button class="btn btn-sm" type="button" @click="menuSelection = [...ALL_SERVER_MENU_KEYS]">全选</button>
+                <button class="btn btn-sm" type="button" @click="menuSelection = [...BASIC_SERVER_MENU_KEYS]">仅基础运维</button>
+              </div>
+            </div>
+            <div v-if="!customizeMenus" class="srv-sub">
+              未开启定制时默认显示全部功能菜单；也可进入该服务器后使用「一键探测远端环境」自动匹配。
+            </div>
+            <div v-else class="menu-check-grid">
+              <label
+                v-for="item in SERVER_MENU_ITEMS"
+                :key="item.key"
+                class="menu-check-item"
+                :class="{ locked: item.required }"
+              >
+                <input
+                  type="checkbox"
+                  :checked="item.required || menuSelection.includes(item.key)"
+                  :disabled="item.required"
+                  @change="toggleFormMenu(item.key)"
+                />
+                <span>{{ item.label }}</span>
+              </label>
             </div>
           </div>
 
@@ -1133,5 +1184,80 @@ function openServerMenu(srv: ServerConfig, ev: MouseEvent, fromButton = false) {
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
+}
+.srv-name-link {
+  cursor: pointer;
+  color: var(--text-primary);
+}
+.srv-name-link:hover {
+  color: var(--accent);
+}
+.srv-tags-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+}
+.tag-pill-sm {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid rgba(47, 129, 247, 0.25);
+}
+.tag-pill-edit {
+  padding-right: 4px;
+}
+.tag-rm-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 1px;
+  display: inline-flex;
+  align-items: center;
+}
+.tag-editor-row {
+  display: flex;
+  gap: 8px;
+}
+.tag-editor-row input {
+  flex: 1;
+}
+.tag-suggest-btn {
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+}
+.tag-suggest-btn:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+.menu-check-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.menu-check-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  font-size: 12px;
+  cursor: pointer;
+}
+.menu-check-item.locked {
+  opacity: 0.75;
+  cursor: default;
 }
 </style>

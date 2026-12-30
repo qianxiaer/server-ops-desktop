@@ -29,17 +29,15 @@ export interface ServerConfig {
   btViaSshTunnel: boolean
   btApiEnabled: boolean
   hasSavedBtKey: boolean
-  giteaEnabled: boolean
-  giteaUrl: string
-  giteaViaSshTunnel: boolean
-  giteaDeployHint: string
-  hasSavedGiteaToken: boolean
   rmqEnabled: boolean
   rmqUrl: string
   rmqViaSshTunnel: boolean
   rmqUsername: string
   rmqDeployHint: string
   hasSavedRmqPassword: boolean
+  tags: string[]
+  sortOrder: number
+  enabledMenus: string[] | null
   createdAt: number
   updatedAt: number
 }
@@ -67,17 +65,14 @@ export interface ServerInput {
   btViaSshTunnel: boolean
   btApiEnabled: boolean
   btApiKey?: string | null
-  giteaEnabled: boolean
-  giteaUrl: string
-  giteaViaSshTunnel: boolean
-  giteaDeployHint: string
-  giteaToken?: string | null
   rmqEnabled: boolean
   rmqUrl: string
   rmqViaSshTunnel: boolean
   rmqUsername: string
   rmqDeployHint: string
   rmqPassword?: string | null
+  tags: string[]
+  enabledMenus?: string[] | null
 }
 
 export interface SshTestResult {
@@ -539,253 +534,6 @@ export interface BtAddDatabaseInput {
   ps: string
 }
 
-export interface GiteaIniEntry {
-  section: string
-  key: string
-  value: string
-}
-
-export interface GiteaConfigSummary {
-  rootUrl: string
-  domain: string
-  httpPort: string
-  sshPort: string
-  dbType: string
-  disableRegistration: string
-  lfsEnabled: string
-  runUser: string
-  repoRoot: string
-  appDataPath: string
-  extraSafeEntries: GiteaIniEntry[]
-}
-
-export interface GiteaDetectionResult {
-  detected: boolean
-  deployMode: 'docker' | 'systemd' | 'none' | string
-  running: boolean
-  statusText: string
-  version: string
-  containerId: string
-  containerName: string
-  containerImage: string
-  composeProject: string
-  composeWorkdir: string
-  serviceUnit: string
-  binaryPath: string
-  runUser: string
-  appIniPath: string
-  hostDataDir: string
-  repoDir: string
-  repoDiskUsage: string
-  httpPort: number
-  suggestedUrl: string
-  config: GiteaConfigSummary
-  notes: string
-}
-
-export interface GiteaTestResult {
-  ok: boolean
-  message: string
-  version: string
-  username: string
-  fullName: string
-  email: string
-  isAdmin: boolean
-  latencyMs: number
-}
-
-export interface GiteaRepoItem {
-  id: number
-  owner: string
-  name: string
-  fullName: string
-  description: string
-  private: boolean
-  fork: boolean
-  mirror: boolean
-  archived: boolean
-  empty: boolean
-  defaultBranch: string
-  sizeKb: number
-  starsCount: number
-  forksCount: number
-  openIssuesCount: number
-  htmlUrl: string
-  cloneUrl: string
-  sshUrl: string
-  updatedAt: string
-  relation: 'owner' | 'org' | 'collaborator' | 'other' | 'public' | ''
-  canAdmin: boolean
-  canPush: boolean
-  canPull: boolean
-}
-
-export interface GiteaCreateRepoInput {
-  serverId: number
-  ownerOrg: string
-  name: string
-  description: string
-  private: boolean
-  autoInit: boolean
-  defaultBranch: string
-  gitignores: string
-  license: string
-}
-
-export interface GiteaUpdateRepoInput {
-  serverId: number
-  owner: string
-  repo: string
-  description?: string | null
-  private?: boolean | null
-  archived?: boolean | null
-}
-
-export interface GiteaUserItem {
-  id: number
-  login: string
-  fullName: string
-  email: string
-  isAdmin: boolean
-  active: boolean
-  prohibitLogin: boolean
-  restricted: boolean
-  lastLogin: string
-  created: string
-  source: 'api' | 'cli' | string
-}
-
-export interface GiteaCreateUserInput {
-  serverId: number
-  username: string
-  email: string
-  password: string
-  fullName: string
-  isAdmin: boolean
-  mustChangePassword: boolean
-}
-
-export interface GiteaUpdateUserInput {
-  serverId: number
-  username: string
-  email?: string | null
-  password?: string | null
-  active?: boolean | null
-  isAdmin?: boolean | null
-  prohibitLogin?: boolean | null
-}
-
-export interface GiteaOrgItem {
-  id: number
-  username: string
-  fullName: string
-  description: string
-  visibility: string
-  website: string
-}
-
-export interface GiteaCronTask {
-  name: string
-  schedule: string
-  next: string
-  prev: string
-  execTimes: number
-}
-
-export interface GiteaBackupItem {
-  filename: string
-  fullPath: string
-  sizeBytes: number
-  mtime: string
-}
-
-export interface GiteaBackupListResult {
-  backupDir: string
-  items: GiteaBackupItem[]
-}
-
-export interface GiteaQuickConfigInput {
-  serverId: number
-  giteaEnabled: boolean
-  giteaUrl: string
-  giteaViaSshTunnel: boolean
-  giteaDeployHint: string
-  giteaToken?: string | null
-}
-
-export interface GiteaHttpsStatus {
-  domain: string
-  port80Owner: string
-  port443Owner: string
-  nginxDetected: boolean
-  nginxBin: string
-  nginxVersion: string
-  nginxVhostDir: string
-  nginxConfPath: string
-  nginxConfExists: boolean
-  acmeInstalled: boolean
-  acmeBin: string
-  certExists: boolean
-  certPath: string
-  certIssuer: string
-  certSubject: string
-  certNotBefore: string
-  certNotAfter: string
-  daysRemaining: number | null
-  giteaHttpPort: number
-  giteaRootUrl: string
-  giteaAppIniPath: string
-  dnsResolvedIps: string
-  pendingIpBackup: string
-  upstreamProbe: string
-}
-
-export interface GiteaHttpsSetupInput {
-  serverId: number
-  domain: string
-  email: string
-  upstreamPort: number
-  clientMaxBodyMb: number
-  updateGiteaIni: boolean
-  forceRenew: boolean
-}
-
-export interface GiteaHttpsSetupResult {
-  ok: boolean
-  error: string
-  domain: string
-  httpsUrl: string
-  nginxConfPath: string
-  certPath: string
-  certNotAfter: string
-  daysRemaining: number | null
-  giteaIniUpdated: boolean
-  giteaRestarted: boolean
-  logs: string
-}
-
-export interface GiteaAccount {
-  id: number
-  serverId: number
-  label: string
-  username: string
-  fullName: string
-  email: string
-  isAdmin: boolean
-  isActive: boolean
-  hasToken: boolean
-  createdAt: number
-  updatedAt: number
-}
-
-export interface GiteaSaveAccountInput {
-  id?: number | null
-  serverId: number
-  label: string
-  token?: string | null
-  setActive: boolean
-}
-
 export interface RmqDetectionResult {
   detected: boolean
   deployMode: 'docker' | 'systemd' | 'none' | string
@@ -1021,6 +769,15 @@ export interface RmqQuickConfigInput {
   rmqPassword?: string | null
 }
 
+export interface ServerCapabilityProbe {
+  hasDocker: boolean
+  hasBaota: boolean
+  hasDatabase: boolean
+  hasRabbitmq: boolean
+  recommendedMenus: string[]
+  summary: string
+}
+
 export function isTauriEnv(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
@@ -1038,6 +795,13 @@ export const api = {
   saveServer: (input: ServerInput) => call<ServerConfig>('save_server', { input }),
   deleteServer: (id: number) => call<void>('delete_server', { id }),
   cloneServer: (id: number) => call<ServerConfig>('clone_server', { id }),
+  reorderServers: (orderedIds: number[]) => call<ServerConfig[]>('reorder_servers', { orderedIds }),
+  updateServerTags: (serverId: number, tags: string[]) =>
+    call<ServerConfig>('update_server_tags', { serverId, tags }),
+  updateServerMenus: (serverId: number, enabledMenus: string[] | null) =>
+    call<ServerConfig>('update_server_menus', { serverId, enabledMenus }),
+  probeServerCapabilities: (serverId: number) =>
+    call<ServerCapabilityProbe>('probe_server_capabilities', { serverId }),
   resetServerFingerprint: (id: number) => call<void>('reset_server_fingerprint', { id }),
   testServerConnection: (input: ServerInput) => call<SshTestResult>('test_server_connection', { input }),
   scanLocalSshConfig: () => call<SshConfigCandidate[]>('scan_local_ssh_config'),
@@ -1246,84 +1010,6 @@ export const api = {
     call<string>('bt_db_sync', { serverId, mode, sid }),
   btDbDelete: (serverId: number, targets: Array<[string, string, string]>) =>
     call<string>('bt_db_delete', { serverId, targets }),
-
-  // Gitea 接管
-  giteaSaveQuickConfig: (input: GiteaQuickConfigInput) =>
-    call<ServerConfig>('gitea_save_quick_config', { input }),
-  giteaDetect: (serverId: number) => call<GiteaDetectionResult>('gitea_detect', { serverId }),
-  giteaTestConnection: (
-    serverId: number,
-    giteaUrl: string,
-    viaSshTunnel: boolean,
-    giteaToken?: string | null
-  ) =>
-    call<GiteaTestResult>('gitea_test_connection', {
-      serverId,
-      giteaUrl,
-      viaSshTunnel,
-      giteaToken: giteaToken ?? null,
-    }),
-  giteaCurrentUser: (serverId: number) =>
-    call<GiteaUserItem>('gitea_current_user', { serverId }),
-  giteaListAccounts: (serverId: number) =>
-    call<GiteaAccount[]>('gitea_list_accounts', { serverId }),
-  giteaSaveAccount: (input: GiteaSaveAccountInput) =>
-    call<GiteaAccount>('gitea_save_account', { input }),
-  giteaSwitchAccount: (serverId: number, accountId: number) =>
-    call<GiteaAccount[]>('gitea_switch_account', { serverId, accountId }),
-  giteaDeleteAccount: (serverId: number, accountId: number) =>
-    call<GiteaAccount[]>('gitea_delete_account', { serverId, accountId }),
-  giteaServiceAction: (serverId: number, action: 'start' | 'stop' | 'restart') =>
-    call<CommandExecResult>('gitea_service_action', { serverId, action }),
-  giteaLogs: (serverId: number, lines = 200, filter = '') =>
-    call<string>('gitea_logs', { serverId, lines, filter }),
-  giteaDoctor: (serverId: number) => call<CommandExecResult>('gitea_doctor', { serverId }),
-  giteaListRepos: (serverId: number, query = '', limit = 100) =>
-    call<GiteaRepoItem[]>('gitea_list_repos', { serverId, query, limit }),
-  giteaCreateRepo: (input: GiteaCreateRepoInput) =>
-    call<GiteaRepoItem>('gitea_create_repo', { input }),
-  giteaUpdateRepo: (input: GiteaUpdateRepoInput) =>
-    call<GiteaRepoItem>('gitea_update_repo', { input }),
-  giteaSyncMirror: (serverId: number, owner: string, repo: string) =>
-    call<string>('gitea_sync_mirror', { serverId, owner, repo }),
-  giteaDeleteRepo: (serverId: number, owner: string, repo: string) =>
-    call<string>('gitea_delete_repo', { serverId, owner, repo }),
-  giteaListUsers: (serverId: number) => call<GiteaUserItem[]>('gitea_list_users', { serverId }),
-  giteaCliListUsers: (serverId: number) =>
-    call<GiteaUserItem[]>('gitea_cli_list_users', { serverId }),
-  giteaCreateUser: (input: GiteaCreateUserInput, useCli: boolean) =>
-    call<string>('gitea_create_user', { input, useCli }),
-  giteaUpdateUser: (input: GiteaUpdateUserInput) =>
-    call<GiteaUserItem>('gitea_update_user', { input }),
-  giteaDeleteUser: (serverId: number, username: string, purge = false) =>
-    call<string>('gitea_delete_user', { serverId, username, purge }),
-  giteaCliChangePassword: (serverId: number, username: string, newPassword: string) =>
-    call<string>('gitea_cli_change_password', { serverId, username, newPassword }),
-  giteaListOrgs: (serverId: number) => call<GiteaOrgItem[]>('gitea_list_orgs', { serverId }),
-  giteaCreateOrg: (
-    serverId: number,
-    username: string,
-    fullName: string,
-    description: string,
-    visibility: 'public' | 'limited' | 'private'
-  ) => call<GiteaOrgItem>('gitea_create_org', { serverId, username, fullName, description, visibility }),
-  giteaListCron: (serverId: number) => call<GiteaCronTask[]>('gitea_list_cron', { serverId }),
-  giteaRunCron: (serverId: number, taskName: string) =>
-    call<string>('gitea_run_cron', { serverId, taskName }),
-  giteaListBackups: (serverId: number, backupDir?: string | null) =>
-    call<GiteaBackupListResult>('gitea_list_backups', { serverId, backupDir: backupDir ?? null }),
-  giteaCreateBackup: (serverId: number, backupDir?: string | null) =>
-    call<GiteaBackupItem>('gitea_create_backup', { serverId, backupDir: backupDir ?? null }),
-  giteaDeleteBackup: (serverId: number, filename: string, backupDir?: string | null) =>
-    call<string>('gitea_delete_backup', { serverId, backupDir: backupDir ?? null, filename }),
-  giteaHttpsStatus: (serverId: number, domain?: string | null) =>
-    call<GiteaHttpsStatus>('gitea_https_status', { serverId, domain: domain ?? null }),
-  giteaSetupHttps: (input: GiteaHttpsSetupInput) =>
-    call<GiteaHttpsSetupResult>('gitea_setup_https', { input }),
-  giteaRenewHttps: (serverId: number, domain: string) =>
-    call<GiteaHttpsSetupResult>('gitea_renew_https', { serverId, domain }),
-  giteaRestoreNginxBackup: (serverId: number) =>
-    call<string>('gitea_restore_nginx_backup', { serverId }),
 
   // RabbitMQ 接管
   rmqSaveQuickConfig: (input: RmqQuickConfigInput) =>

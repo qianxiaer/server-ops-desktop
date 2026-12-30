@@ -22,6 +22,7 @@ import { api, isTauriEnv, subscribeTerminalEvents } from '../api/tauri'
 const props = defineProps<{
   servers: ServerConfig[]
   visible: boolean
+  lockedServerId?: number | null
 }>()
 
 interface TermTab {
@@ -79,11 +80,26 @@ let tabSeq = 1
 let toastTimer: number | null = null
 let resizeTimer: number | null = null
 
-const activeTab = computed(() => tabs.value.find((t) => t.tabId === activeTabId.value) ?? null)
+const visibleTabs = computed(() =>
+  props.lockedServerId ? tabs.value.filter((t) => t.serverId === props.lockedServerId) : tabs.value
+)
+const activeTab = computed(() => visibleTabs.value.find((t) => t.tabId === activeTabId.value) ?? null)
 
 watch(
-  () => props.servers,
-  (list) => {
+  () => [props.servers, props.lockedServerId] as const,
+  ([list, locked]) => {
+    if (locked && list.some((s) => s.id === locked)) {
+      selectedServerId.value = locked
+      const matching = tabs.value.filter((t) => t.serverId === locked)
+      if (matching.length > 0) {
+        if (!matching.some((t) => t.tabId === activeTabId.value)) {
+          activeTabId.value = matching[matching.length - 1].tabId
+        }
+      } else {
+        activeTabId.value = null
+      }
+      return
+    }
     if (list.length > 0 && (!selectedServerId.value || !list.some((s) => s.id === selectedServerId.value))) {
       selectedServerId.value = list[0].id
     }
@@ -626,7 +642,7 @@ defineExpose({
     <!-- 顶部工具条 -->
     <div class="card term-toolbar">
       <div class="toolbar-left">
-        <select v-model="selectedServerId" class="server-select" title="选择要打开终端的服务器">
+        <select v-if="!lockedServerId" v-model="selectedServerId" class="server-select" title="选择要打开终端的服务器">
           <option v-if="servers.length === 0" :value="null">暂无服务器节点</option>
           <option v-for="s in servers" :key="s.id" :value="s.id">{{ s.name }} ({{ s.host }})</option>
         </select>
@@ -705,9 +721,9 @@ defineExpose({
     </div>
 
     <!-- 多标签页切换条 -->
-    <div v-if="tabs.length > 0" class="tab-strip">
+    <div v-if="visibleTabs.length > 0" class="tab-strip">
       <div
-        v-for="tab in tabs"
+        v-for="tab in visibleTabs"
         :key="tab.tabId"
         class="term-tab"
         :class="{ active: tab.tabId === activeTabId }"
@@ -740,13 +756,18 @@ defineExpose({
     <div class="term-stage card">
       <div v-if="toastMsg" class="toast-pill">{{ toastMsg }}</div>
 
-      <div v-if="tabs.length === 0" class="empty-stage">
+      <div v-if="visibleTabs.length === 0" class="empty-stage">
         <TerminalIcon :size="36" style="color: var(--accent); opacity: 0.9" />
         <h3>交互式 SSH 终端</h3>
         <p class="empty-sub">
           复用已有 SSH 长连接打开全功能 PTY，支持 vim/htop/tail、智能 Ctrl+C/V 与右键粘贴、多行命令安全防误触。
         </p>
-        <div v-if="servers.length > 0" class="quick-server-grid">
+        <div v-if="lockedServerId" style="margin-top: 4px">
+          <button class="btn btn-primary" @click="openTabForServer(lockedServerId)">
+            <Plus :size="14" /> 开启当前服务器终端
+          </button>
+        </div>
+        <div v-else-if="servers.length > 0" class="quick-server-grid">
           <button
             v-for="srv in servers"
             :key="srv.id"
@@ -764,7 +785,7 @@ defineExpose({
 
       <div
         v-for="tab in tabs"
-        v-show="tab.tabId === activeTabId"
+        v-show="tab.tabId === activeTabId && (!lockedServerId || tab.serverId === lockedServerId)"
         :key="tab.tabId"
         class="term-viewport-wrap"
       >

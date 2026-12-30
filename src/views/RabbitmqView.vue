@@ -50,6 +50,7 @@ import { formatBytes } from '../utils/format'
 const props = defineProps<{
   servers: ServerConfig[]
   visible?: boolean
+  lockedServerId?: number | null
 }>()
 
 const emit = defineEmits<{
@@ -84,6 +85,7 @@ const vhostFilter = ref('')
 const vhosts = ref<RmqVhostItem[]>([])
 const queues = ref<RmqQueueItem[]>([])
 const queueMode = ref<'api' | 'cli'>('api')
+const queueHint = ref('')
 const queueSearch = ref('')
 const queueStateFilter = ref<'all' | 'backlog' | 'noconsumer'>('all')
 const createQueueModal = ref({
@@ -223,8 +225,12 @@ function showNotice(msg: string) {
 }
 
 watch(
-  () => props.servers,
-  (list) => {
+  () => [props.servers, props.lockedServerId] as const,
+  ([list, locked]) => {
+    if (locked && list.some((s) => s.id === locked)) {
+      if (targetId.value !== locked) targetId.value = locked
+      return
+    }
     if (list.length > 0 && (!targetId.value || !list.some((s) => s.id === targetId.value))) {
       targetId.value = list[0].id
     }
@@ -234,10 +240,26 @@ watch(
 
 watch(
   [targetId, () => props.visible],
-  ([sid, vis]) => {
-    if (sid && vis !== false && isTauriEnv()) {
-      void loadOverview()
+  ([sid, vis], prev) => {
+    const prevSid = prev?.[0]
+    if (!sid || vis === false || !isTauriEnv()) return
+    if (sid !== prevSid) {
+      detection.value = null
+      overview.value = null
+      queues.value = []
+      exchanges.value = []
+      bindings.value = []
+      connections.value = []
+      users.value = []
+      permissions.value = []
+      queueHint.value = ''
+      userHint.value = ''
     }
+    void loadOverview()
+    if (subTab.value === 'queues') void loadQueues()
+    if (subTab.value === 'exchanges' && apiReady.value) void loadExchangesAndBindings()
+    if (subTab.value === 'connections' && apiReady.value) void loadConnections()
+    if (subTab.value === 'admin') void loadAdminData()
   },
   { immediate: true }
 )
@@ -550,15 +572,22 @@ async function loadQueues() {
   if (!targetId.value) return
   loading.value = true
   errMsg.value = ''
+  queueHint.value = ''
   try {
     if (apiReady.value) {
-      await ensureVhostsLoaded()
-      queues.value = await api.rmqListQueues(targetId.value, vhostFilter.value)
-      queueMode.value = 'api'
+      try {
+        await ensureVhostsLoaded()
+        queues.value = await api.rmqListQueues(targetId.value, vhostFilter.value)
+        queueMode.value = 'api'
+        return
+      } catch (e) {
+        queueHint.value = `API 队列拉取受限（${String(e)}），已自动切换 SSH CLI 模式`
+      }
     } else {
-      queues.value = await api.rmqCliListQueues(targetId.value, vhostFilter.value || '/')
-      queueMode.value = 'cli'
+      queueHint.value = '未配置 Management API 账号密码，已切换 SSH CLI 模式读取队列'
     }
+    queueMode.value = 'cli'
+    queues.value = await api.rmqCliListQueues(targetId.value, vhostFilter.value || '/')
   } catch (e) {
     errMsg.value = String(e)
   } finally {
@@ -1017,7 +1046,7 @@ async function submitPermission() {
         </div>
       </div>
       <div class="toolbar-actions">
-        <select v-model="targetId" class="srv-select">
+        <select v-if="!lockedServerId" v-model="targetId" class="srv-select">
           <option v-if="servers.length === 0" :value="null">请先添加服务器</option>
           <option v-for="s in servers" :key="s.id" :value="s.id">
             {{ s.name }} ({{ s.host }})
@@ -1088,7 +1117,13 @@ async function submitPermission() {
             <div class="card stat-card">
               <div class="stat-label">部署容器 / 服务</div>
               <div class="stat-val">
-                {{ detection.deployMode === 'docker' ? 'Docker 容器' : 'Systemd 服务' }}
+                {{
+                  detection.deployMode === 'docker'
+                    ? 'Docker 容器'
+                    : detection.deployMode === 'process'
+                      ? '原生进程'
+                      : 'Systemd 服务'
+                }}
               </div>
               <div class="muted-sm mono">
                 {{ detection.deployMode === 'docker' ? detection.containerName : detection.serviceUnit }}
@@ -1273,6 +1308,7 @@ async function submitPermission() {
           <Plus :size="13" /> 新建队列
         </button>
       </div>
+      <div v-if="queueHint" class="card hint-banner">{{ queueHint }}</div>
 
       <div class="card table-card">
         <table class="data-table">

@@ -6,9 +6,73 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{
     AlertChannel, AlertChannelInput, AlertEvent, AlertRule, AlertRuleInput, DiskPartition,
-    GiteaAccount, MetricSample, OpsAuditLog, QuickCommand, QuickCommandInput, ServerConfig,
-    ServerInput, SshKeyRecord,
+    MetricSample, OpsAuditLog, QuickCommand, QuickCommandInput, ServerConfig, ServerInput,
+    SshKeyRecord,
 };
+
+pub const VALID_SERVER_MENUS: &[&str] = &[
+    "overview",
+    "terminal",
+    "files",
+    "docker",
+    "database",
+    "rabbitmq",
+    "ports",
+    "ops",
+    "ssh_keys",
+    "alerts",
+];
+
+pub fn normalize_tags(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed: String = item.trim().chars().take(24).collect();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&trimmed)) {
+            out.push(trimmed);
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn normalize_enabled_menus(raw: Option<&[String]>) -> Option<Vec<String>> {
+    let list = raw?;
+    let mut out = vec!["overview".to_string()];
+    for key in VALID_SERVER_MENUS {
+        if *key == "overview" {
+            continue;
+        }
+        if list.iter().any(|m| m.trim() == *key) {
+            out.push((*key).to_string());
+        }
+    }
+    Some(out)
+}
+
+fn parse_tags_json(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<String>>(trimmed)
+        .map(|v| normalize_tags(&v))
+        .unwrap_or_default()
+}
+
+fn parse_enabled_menus_json(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Vec<String>>(trimmed)
+        .ok()
+        .and_then(|v| normalize_enabled_menus(Some(&v)))
+}
 
 pub struct Database {
     conn: Mutex<Connection>,
@@ -73,15 +137,14 @@ impl Database {
                 bt_panel_url TEXT NOT NULL DEFAULT '',
                 bt_via_ssh_tunnel INTEGER NOT NULL DEFAULT 1,
                 bt_api_enabled INTEGER NOT NULL DEFAULT 0,
-                gitea_enabled INTEGER NOT NULL DEFAULT 0,
-                gitea_url TEXT NOT NULL DEFAULT '',
-                gitea_via_ssh_tunnel INTEGER NOT NULL DEFAULT 1,
-                gitea_deploy_hint TEXT NOT NULL DEFAULT '',
                 rmq_enabled INTEGER NOT NULL DEFAULT 0,
                 rmq_url TEXT NOT NULL DEFAULT '',
                 rmq_via_ssh_tunnel INTEGER NOT NULL DEFAULT 1,
                 rmq_username TEXT NOT NULL DEFAULT '',
                 rmq_deploy_hint TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                enabled_menus_json TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -177,21 +240,6 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_audit_ts ON ops_audit_logs(executed_at DESC);
 
-            CREATE TABLE IF NOT EXISTS gitea_accounts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                server_id INTEGER NOT NULL,
-                label TEXT NOT NULL DEFAULT '',
-                username TEXT NOT NULL DEFAULT '',
-                full_name TEXT NOT NULL DEFAULT '',
-                email TEXT NOT NULL DEFAULT '',
-                is_admin INTEGER NOT NULL DEFAULT 0,
-                is_active INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                FOREIGN KEY(server_id) REFERENCES servers(id) ON DELETE CASCADE
-            );
-            CREATE INDEX IF NOT EXISTS idx_gitea_accounts_server ON gitea_accounts(server_id, is_active DESC, id ASC);
-
             CREATE TABLE IF NOT EXISTS ssh_keys (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -233,21 +281,38 @@ impl Database {
             ("bt_panel_url", "ALTER TABLE servers ADD COLUMN bt_panel_url TEXT NOT NULL DEFAULT ''"),
             ("bt_via_ssh_tunnel", "ALTER TABLE servers ADD COLUMN bt_via_ssh_tunnel INTEGER NOT NULL DEFAULT 1"),
             ("bt_api_enabled", "ALTER TABLE servers ADD COLUMN bt_api_enabled INTEGER NOT NULL DEFAULT 0"),
-            ("gitea_enabled", "ALTER TABLE servers ADD COLUMN gitea_enabled INTEGER NOT NULL DEFAULT 0"),
-            ("gitea_url", "ALTER TABLE servers ADD COLUMN gitea_url TEXT NOT NULL DEFAULT ''"),
-            ("gitea_via_ssh_tunnel", "ALTER TABLE servers ADD COLUMN gitea_via_ssh_tunnel INTEGER NOT NULL DEFAULT 1"),
-            ("gitea_deploy_hint", "ALTER TABLE servers ADD COLUMN gitea_deploy_hint TEXT NOT NULL DEFAULT ''"),
             ("rmq_enabled", "ALTER TABLE servers ADD COLUMN rmq_enabled INTEGER NOT NULL DEFAULT 0"),
             ("rmq_url", "ALTER TABLE servers ADD COLUMN rmq_url TEXT NOT NULL DEFAULT ''"),
             ("rmq_via_ssh_tunnel", "ALTER TABLE servers ADD COLUMN rmq_via_ssh_tunnel INTEGER NOT NULL DEFAULT 1"),
             ("rmq_username", "ALTER TABLE servers ADD COLUMN rmq_username TEXT NOT NULL DEFAULT ''"),
             ("rmq_deploy_hint", "ALTER TABLE servers ADD COLUMN rmq_deploy_hint TEXT NOT NULL DEFAULT ''"),
             ("ssh_key_id", "ALTER TABLE servers ADD COLUMN ssh_key_id INTEGER"),
+            ("tags_json", "ALTER TABLE servers ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"),
+            ("sort_order", "ALTER TABLE servers ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"),
+            ("enabled_menus_json", "ALTER TABLE servers ADD COLUMN enabled_menus_json TEXT NOT NULL DEFAULT ''"),
         ];
+        let had_sort_order = cols.iter().any(|c| c == "sort_order");
         for (col, sql) in migrations {
             if !cols.iter().any(|c| c == col) {
                 conn.execute(sql, [])
                     .map_err(|e| format!("迁移列 {} 失败: {}", col, e))?;
+            }
+        }
+        if !had_sort_order {
+            let mut id_stmt = conn
+                .prepare("SELECT id FROM servers ORDER BY group_name ASC, id ASC")
+                .map_err(|e| e.to_string())?;
+            let ids: Vec<i64> = id_stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect();
+            for (idx, id) in ids.into_iter().enumerate() {
+                conn.execute(
+                    "UPDATE servers SET sort_order = ?1 WHERE id = ?2",
+                    params![(idx as i64) + 1, id],
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -297,10 +362,9 @@ impl Database {
                  remember_secret, connect_timeout_sec, keepalive_sec, poll_interval_sec, max_backoff_sec,
                  auto_connect, host_fingerprint, enabled, os_info, has_docker,
                  bt_panel_url, bt_via_ssh_tunnel, bt_api_enabled,
-                 gitea_enabled, gitea_url, gitea_via_ssh_tunnel, gitea_deploy_hint,
                  rmq_enabled, rmq_url, rmq_via_ssh_tunnel, rmq_username, rmq_deploy_hint,
-                 created_at, updated_at
-                 FROM servers ORDER BY group_name ASC, id ASC",
+                 created_at, updated_at, tags_json, sort_order, enabled_menus_json
+                 FROM servers ORDER BY sort_order ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -320,9 +384,8 @@ impl Database {
              remember_secret, connect_timeout_sec, keepalive_sec, poll_interval_sec, max_backoff_sec,
              auto_connect, host_fingerprint, enabled, os_info, has_docker,
              bt_panel_url, bt_via_ssh_tunnel, bt_api_enabled,
-             gitea_enabled, gitea_url, gitea_via_ssh_tunnel, gitea_deploy_hint,
              rmq_enabled, rmq_url, rmq_via_ssh_tunnel, rmq_username, rmq_deploy_hint,
-             created_at, updated_at
+             created_at, updated_at, tags_json, sort_order, enabled_menus_json
              FROM servers WHERE id = ?1",
             params![id],
             |row| Ok(Self::map_server_row(row)),
@@ -332,6 +395,8 @@ impl Database {
     }
 
     fn map_server_row(row: &rusqlite::Row<'_>) -> ServerConfig {
+        let tags_raw: String = row.get(30).unwrap_or_default();
+        let menus_raw: String = row.get(32).unwrap_or_default();
         ServerConfig {
             id: row.get(0).unwrap_or(0),
             name: row.get(1).unwrap_or_default(),
@@ -359,19 +424,17 @@ impl Database {
             bt_via_ssh_tunnel: row.get::<_, i64>(21).unwrap_or(1) != 0,
             bt_api_enabled: row.get::<_, i64>(22).unwrap_or(0) != 0,
             has_saved_bt_key: false,
-            gitea_enabled: row.get::<_, i64>(23).unwrap_or(0) != 0,
-            gitea_url: row.get(24).unwrap_or_default(),
-            gitea_via_ssh_tunnel: row.get::<_, i64>(25).unwrap_or(1) != 0,
-            gitea_deploy_hint: row.get(26).unwrap_or_default(),
-            has_saved_gitea_token: false,
-            rmq_enabled: row.get::<_, i64>(27).unwrap_or(0) != 0,
-            rmq_url: row.get(28).unwrap_or_default(),
-            rmq_via_ssh_tunnel: row.get::<_, i64>(29).unwrap_or(1) != 0,
-            rmq_username: row.get(30).unwrap_or_default(),
-            rmq_deploy_hint: row.get(31).unwrap_or_default(),
+            rmq_enabled: row.get::<_, i64>(23).unwrap_or(0) != 0,
+            rmq_url: row.get(24).unwrap_or_default(),
+            rmq_via_ssh_tunnel: row.get::<_, i64>(25).unwrap_or(1) != 0,
+            rmq_username: row.get(26).unwrap_or_default(),
+            rmq_deploy_hint: row.get(27).unwrap_or_default(),
             has_saved_rmq_password: false,
-            created_at: row.get(32).unwrap_or(0),
-            updated_at: row.get(33).unwrap_or(0),
+            tags: parse_tags_json(&tags_raw),
+            sort_order: row.get(31).unwrap_or(0),
+            enabled_menus: parse_enabled_menus_json(&menus_raw),
+            created_at: row.get(28).unwrap_or(0),
+            updated_at: row.get(29).unwrap_or(0),
         }
     }
 
@@ -383,6 +446,13 @@ impl Database {
         let timeout = input.connect_timeout_sec.max(3);
         let keepalive = input.keepalive_sec.max(10);
         let max_backoff = input.max_backoff_sec.max(15);
+        let clean_tags = normalize_tags(&input.tags);
+        let tags_json = serde_json::to_string(&clean_tags).unwrap_or_else(|_| "[]".to_string());
+        let clean_menus = normalize_enabled_menus(input.enabled_menus.as_deref());
+        let menus_json = match clean_menus {
+            Some(ref m) => serde_json::to_string(m).unwrap_or_default(),
+            None => String::new(),
+        };
 
         if let Some(id) = input.id {
             conn.execute(
@@ -390,10 +460,9 @@ impl Database {
                  auth_type=?7, key_path=?8, ssh_key_id=?9, remember_secret=?10, connect_timeout_sec=?11, keepalive_sec=?12,
                  poll_interval_sec=?13, max_backoff_sec=?14, auto_connect=?15, enabled=?16,
                  bt_panel_url=?17, bt_via_ssh_tunnel=?18, bt_api_enabled=?19,
-                 gitea_enabled=?20, gitea_url=?21, gitea_via_ssh_tunnel=?22, gitea_deploy_hint=?23,
-                 rmq_enabled=?24, rmq_url=?25, rmq_via_ssh_tunnel=?26, rmq_username=?27, rmq_deploy_hint=?28,
-                 updated_at=?29
-                 WHERE id=?30",
+                 rmq_enabled=?20, rmq_url=?21, rmq_via_ssh_tunnel=?22, rmq_username=?23, rmq_deploy_hint=?24,
+                 tags_json=?25, enabled_menus_json=?26, updated_at=?27
+                 WHERE id=?28",
                 params![
                     input.name.trim(),
                     input.group_name.trim(),
@@ -414,15 +483,13 @@ impl Database {
                     input.bt_panel_url.trim(),
                     if input.bt_via_ssh_tunnel { 1 } else { 0 },
                     if input.bt_api_enabled { 1 } else { 0 },
-                    if input.gitea_enabled { 1 } else { 0 },
-                    input.gitea_url.trim(),
-                    if input.gitea_via_ssh_tunnel { 1 } else { 0 },
-                    input.gitea_deploy_hint.trim(),
                     if input.rmq_enabled { 1 } else { 0 },
                     input.rmq_url.trim(),
                     if input.rmq_via_ssh_tunnel { 1 } else { 0 },
                     input.rmq_username.trim(),
                     input.rmq_deploy_hint.trim(),
+                    tags_json,
+                    menus_json,
                     now,
                     id,
                 ],
@@ -430,15 +497,17 @@ impl Database {
             .map_err(|e| format!("更新服务器失败: {}", e))?;
             Ok(id)
         } else {
+            let next_order: i64 = conn
+                .query_row("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM servers", [], |r| r.get(0))
+                .unwrap_or(1);
             conn.execute(
                 "INSERT INTO servers (name, group_name, remark, host, port, username, auth_type, key_path, ssh_key_id,
                  remember_secret, connect_timeout_sec, keepalive_sec, poll_interval_sec, max_backoff_sec,
                  auto_connect, host_fingerprint, enabled, os_info, has_docker,
                  bt_panel_url, bt_via_ssh_tunnel, bt_api_enabled,
-                 gitea_enabled, gitea_url, gitea_via_ssh_tunnel, gitea_deploy_hint,
                  rmq_enabled, rmq_url, rmq_via_ssh_tunnel, rmq_username, rmq_deploy_hint,
-                 created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, '', ?16, '', 0, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?29)",
+                 tags_json, sort_order, enabled_menus_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, '', ?16, '', 0, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?28)",
                 params![
                     input.name.trim(),
                     input.group_name.trim(),
@@ -459,15 +528,14 @@ impl Database {
                     input.bt_panel_url.trim(),
                     if input.bt_via_ssh_tunnel { 1 } else { 0 },
                     if input.bt_api_enabled { 1 } else { 0 },
-                    if input.gitea_enabled { 1 } else { 0 },
-                    input.gitea_url.trim(),
-                    if input.gitea_via_ssh_tunnel { 1 } else { 0 },
-                    input.gitea_deploy_hint.trim(),
                     if input.rmq_enabled { 1 } else { 0 },
                     input.rmq_url.trim(),
                     if input.rmq_via_ssh_tunnel { 1 } else { 0 },
                     input.rmq_username.trim(),
                     input.rmq_deploy_hint.trim(),
+                    tags_json,
+                    next_order,
+                    menus_json,
                     now,
                 ],
             )
@@ -476,28 +544,82 @@ impl Database {
         }
     }
 
-    pub fn update_server_gitea_config(
-        &self,
-        id: i64,
-        enabled: bool,
-        url: &str,
-        via_ssh_tunnel: bool,
-        deploy_hint: &str,
-    ) -> Result<(), String> {
+    pub fn reorder_servers(&self, ordered_ids: &[i64]) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let all_ids: Vec<i64> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM servers ORDER BY sort_order ASC, id ASC")
+                .map_err(|e| e.to_string())?;
+            let collected: Vec<i64> = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect();
+            collected
+        };
+
+        let mut order: i64 = 1;
+        let mut seen = Vec::new();
+        for id in ordered_ids {
+            if all_ids.contains(id) && !seen.contains(id) {
+                tx.execute(
+                    "UPDATE servers SET sort_order = ?1 WHERE id = ?2",
+                    params![order, id],
+                )
+                .map_err(|e| format!("更新服务器排序失败: {}", e))?;
+                seen.push(*id);
+                order += 1;
+            }
+        }
+        for id in all_ids {
+            if !seen.contains(&id) {
+                tx.execute(
+                    "UPDATE servers SET sort_order = ?1 WHERE id = ?2",
+                    params![order, id],
+                )
+                .map_err(|e| format!("更新服务器排序失败: {}", e))?;
+                order += 1;
+            }
+        }
+        tx.commit().map_err(|e| format!("提交排序事务失败: {}", e))?;
+        Ok(())
+    }
+
+    pub fn update_server_tags(&self, id: i64, tags: &[String]) -> Result<(), String> {
         let now = Utc::now().timestamp();
+        let clean = normalize_tags(tags);
+        let tags_json = serde_json::to_string(&clean).unwrap_or_else(|_| "[]".to_string());
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE servers SET gitea_enabled=?1, gitea_url=?2, gitea_via_ssh_tunnel=?3, gitea_deploy_hint=?4, updated_at=?5 WHERE id=?6",
-            params![
-                if enabled { 1 } else { 0 },
-                url.trim(),
-                if via_ssh_tunnel { 1 } else { 0 },
-                deploy_hint.trim(),
-                now,
-                id,
-            ],
-        )
-        .map_err(|e| format!("更新 Gitea 配置失败: {}", e))?;
+        let affected = conn
+            .execute(
+                "UPDATE servers SET tags_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params![tags_json, now, id],
+            )
+            .map_err(|e| format!("更新服务器标签失败: {}", e))?;
+        if affected == 0 {
+            return Err("服务器节点不存在".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn update_server_menus(&self, id: i64, enabled_menus: Option<&[String]>) -> Result<(), String> {
+        let now = Utc::now().timestamp();
+        let clean = normalize_enabled_menus(enabled_menus);
+        let menus_json = match clean {
+            Some(ref m) => serde_json::to_string(m).unwrap_or_default(),
+            None => String::new(),
+        };
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let affected = conn
+            .execute(
+                "UPDATE servers SET enabled_menus_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params![menus_json, now, id],
+            )
+            .map_err(|e| format!("更新服务器菜单失败: {}", e))?;
+        if affected == 0 {
+            return Err("服务器节点不存在".to_string());
+        }
         Ok(())
     }
 
@@ -957,203 +1079,6 @@ impl Database {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
-    fn map_gitea_account_row(row: &rusqlite::Row<'_>) -> GiteaAccount {
-        GiteaAccount {
-            id: row.get(0).unwrap_or(0),
-            server_id: row.get(1).unwrap_or(0),
-            label: row.get(2).unwrap_or_default(),
-            username: row.get(3).unwrap_or_default(),
-            full_name: row.get(4).unwrap_or_default(),
-            email: row.get(5).unwrap_or_default(),
-            is_admin: row.get::<_, i64>(6).unwrap_or(0) != 0,
-            is_active: row.get::<_, i64>(7).unwrap_or(0) != 0,
-            has_token: false,
-            created_at: row.get(8).unwrap_or(0),
-            updated_at: row.get(9).unwrap_or(0),
-        }
-    }
-
-    pub fn list_gitea_accounts(&self, server_id: i64) -> Result<Vec<GiteaAccount>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, server_id, label, username, full_name, email, is_admin, is_active, created_at, updated_at
-                 FROM gitea_accounts WHERE server_id = ?1 ORDER BY is_active DESC, id ASC",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![server_id], |row| Ok(Self::map_gitea_account_row(row)))
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(|e| e.to_string())?);
-        }
-        Ok(out)
-    }
-
-    pub fn get_active_gitea_account(&self, server_id: i64) -> Result<Option<GiteaAccount>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.query_row(
-            "SELECT id, server_id, label, username, full_name, email, is_admin, is_active, created_at, updated_at
-             FROM gitea_accounts WHERE server_id = ?1 AND is_active = 1 ORDER BY id ASC LIMIT 1",
-            params![server_id],
-            |row| Ok(Self::map_gitea_account_row(row)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())
-    }
-
-    pub fn find_gitea_account_by_username(
-        &self,
-        server_id: i64,
-        username: &str,
-    ) -> Result<Option<GiteaAccount>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.query_row(
-            "SELECT id, server_id, label, username, full_name, email, is_admin, is_active, created_at, updated_at
-             FROM gitea_accounts WHERE server_id = ?1 AND lower(username) = lower(?2) LIMIT 1",
-            params![server_id, username.trim()],
-            |row| Ok(Self::map_gitea_account_row(row)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())
-    }
-
-    pub fn upsert_gitea_account(
-        &self,
-        id: Option<i64>,
-        server_id: i64,
-        label: &str,
-        username: &str,
-        full_name: &str,
-        email: &str,
-        is_admin: bool,
-        set_active: bool,
-    ) -> Result<i64, String> {
-        let now = Utc::now().timestamp();
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let active_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(1) FROM gitea_accounts WHERE server_id = ?1 AND is_active = 1",
-                params![server_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let should_activate = set_active || active_count == 0;
-        if should_activate {
-            conn.execute(
-                "UPDATE gitea_accounts SET is_active = 0 WHERE server_id = ?1",
-                params![server_id],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-
-        if let Some(acc_id) = id {
-            let active_sql = if should_activate {
-                ", is_active = 1"
-            } else {
-                ""
-            };
-            let sql = format!(
-                "UPDATE gitea_accounts SET label=?1, username=?2, full_name=?3, email=?4, is_admin=?5, updated_at=?6{} WHERE id=?7 AND server_id=?8",
-                active_sql
-            );
-            conn.execute(
-                &sql,
-                params![
-                    label.trim(),
-                    username.trim(),
-                    full_name.trim(),
-                    email.trim(),
-                    if is_admin { 1 } else { 0 },
-                    now,
-                    acc_id,
-                    server_id,
-                ],
-            )
-            .map_err(|e| format!("更新 Gitea 账号失败: {}", e))?;
-            Ok(acc_id)
-        } else {
-            conn.execute(
-                "INSERT INTO gitea_accounts (server_id, label, username, full_name, email, is_admin, is_active, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-                params![
-                    server_id,
-                    label.trim(),
-                    username.trim(),
-                    full_name.trim(),
-                    email.trim(),
-                    if is_admin { 1 } else { 0 },
-                    if should_activate { 1 } else { 0 },
-                    now,
-                ],
-            )
-            .map_err(|e| format!("新增 Gitea 账号失败: {}", e))?;
-            Ok(conn.last_insert_rowid())
-        }
-    }
-
-    pub fn set_active_gitea_account(&self, server_id: i64, account_id: i64) -> Result<(), String> {
-        let now = Utc::now().timestamp();
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let exists: i64 = conn
-            .query_row(
-                "SELECT COUNT(1) FROM gitea_accounts WHERE id = ?1 AND server_id = ?2",
-                params![account_id, server_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if exists == 0 {
-            return Err("目标 Gitea 账号不存在".to_string());
-        }
-        conn.execute(
-            "UPDATE gitea_accounts SET is_active = 0 WHERE server_id = ?1",
-            params![server_id],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE gitea_accounts SET is_active = 1, updated_at = ?1 WHERE id = ?2 AND server_id = ?3",
-            params![now, account_id, server_id],
-        )
-        .map_err(|e| format!("切换 Gitea 账号失败: {}", e))?;
-        Ok(())
-    }
-
-    pub fn delete_gitea_account(&self, server_id: i64, account_id: i64) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let was_active: i64 = conn
-            .query_row(
-                "SELECT is_active FROM gitea_accounts WHERE id = ?1 AND server_id = ?2",
-                params![account_id, server_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-            .unwrap_or(0);
-        conn.execute(
-            "DELETE FROM gitea_accounts WHERE id = ?1 AND server_id = ?2",
-            params![account_id, server_id],
-        )
-        .map_err(|e| format!("删除 Gitea 账号失败: {}", e))?;
-        if was_active != 0 {
-            let next_id: Option<i64> = conn
-                .query_row(
-                    "SELECT id FROM gitea_accounts WHERE server_id = ?1 ORDER BY id ASC LIMIT 1",
-                    params![server_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-            if let Some(nid) = next_id {
-                let _ = conn.execute(
-                    "UPDATE gitea_accounts SET is_active = 1 WHERE id = ?1",
-                    params![nid],
-                );
-            }
-        }
-        Ok(())
-    }
-
     // ───────────────────────── SSH 密钥库 CRUD ─────────────────────────
 
     fn map_ssh_key_row(row: &rusqlite::Row<'_>) -> SshKeyRecord {
@@ -1387,17 +1312,14 @@ mod tests {
                 bt_via_ssh_tunnel: true,
                 bt_api_enabled: true,
                 bt_api_key: None,
-                gitea_enabled: false,
-                gitea_url: String::new(),
-                gitea_via_ssh_tunnel: true,
-                gitea_deploy_hint: String::new(),
-                gitea_token: None,
-                rmq_enabled: false,
-                rmq_url: String::new(),
-                rmq_via_ssh_tunnel: true,
-                rmq_username: String::new(),
-                rmq_deploy_hint: String::new(),
+                rmq_enabled: true,
+                rmq_url: "http://127.0.0.1:15672".to_string(),
+                rmq_via_ssh_tunnel: false,
+                rmq_username: "ops".to_string(),
+                rmq_deploy_hint: "rabbitmq".to_string(),
                 rmq_password: None,
+                tags: vec!["生产".to_string(), "核心".to_string(), "生产".to_string()],
+                enabled_menus: Some(vec!["docker".to_string(), "terminal".to_string()]),
             })
             .unwrap();
         assert!(id > 0);
@@ -1406,6 +1328,23 @@ mod tests {
         assert_eq!(srv.port, 2222);
         assert_eq!(srv.name, "HK-Node");
         assert!(srv.bt_api_enabled);
+        assert!(srv.rmq_enabled);
+        assert_eq!(srv.rmq_url, "http://127.0.0.1:15672");
+        assert!(!srv.rmq_via_ssh_tunnel);
+        assert_eq!(srv.rmq_username, "ops");
+        assert_eq!(srv.rmq_deploy_hint, "rabbitmq");
+        assert_eq!(srv.tags, vec!["生产".to_string(), "核心".to_string()]);
+        assert_eq!(srv.sort_order, 1);
+        assert_eq!(
+            srv.enabled_menus,
+            Some(vec![
+                "overview".to_string(),
+                "terminal".to_string(),
+                "docker".to_string()
+            ])
+        );
+        assert!(srv.created_at > 0);
+        assert!(srv.updated_at > 0);
 
         let sample = MetricSample {
             id: 0,
@@ -1475,12 +1414,73 @@ mod tests {
     }
 
     #[test]
-    fn test_gitea_accounts_crud_and_switch() {
-        let db = Database::open_in_memory().expect("open memory db");
+    fn test_legacy_db_with_gitea_schema_compat() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+            CREATE TABLE servers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                group_name TEXT NOT NULL DEFAULT '默认分组',
+                remark TEXT NOT NULL DEFAULT '',
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 22,
+                username TEXT NOT NULL DEFAULT 'root',
+                auth_type TEXT NOT NULL DEFAULT 'password',
+                key_path TEXT NOT NULL DEFAULT '',
+                ssh_key_id INTEGER,
+                remember_secret INTEGER NOT NULL DEFAULT 1,
+                connect_timeout_sec INTEGER NOT NULL DEFAULT 10,
+                keepalive_sec INTEGER NOT NULL DEFAULT 30,
+                poll_interval_sec INTEGER NOT NULL DEFAULT 10,
+                max_backoff_sec INTEGER NOT NULL DEFAULT 60,
+                auto_connect INTEGER NOT NULL DEFAULT 1,
+                host_fingerprint TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                os_info TEXT NOT NULL DEFAULT '',
+                has_docker INTEGER NOT NULL DEFAULT 0,
+                bt_panel_url TEXT NOT NULL DEFAULT '',
+                bt_via_ssh_tunnel INTEGER NOT NULL DEFAULT 1,
+                bt_api_enabled INTEGER NOT NULL DEFAULT 0,
+                gitea_enabled INTEGER NOT NULL DEFAULT 0,
+                gitea_url TEXT NOT NULL DEFAULT '',
+                gitea_via_ssh_tunnel INTEGER NOT NULL DEFAULT 1,
+                gitea_deploy_hint TEXT NOT NULL DEFAULT '',
+                rmq_enabled INTEGER NOT NULL DEFAULT 0,
+                rmq_url TEXT NOT NULL DEFAULT '',
+                rmq_via_ssh_tunnel INTEGER NOT NULL DEFAULT 1,
+                rmq_username TEXT NOT NULL DEFAULT '',
+                rmq_deploy_hint TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                enabled_menus_json TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE gitea_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                server_id INTEGER NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT '',
+                full_name TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                FOREIGN KEY(server_id) REFERENCES servers(id) ON DELETE CASCADE
+            );",
+        )
+        .unwrap();
+        let db = Database {
+            conn: Mutex::new(conn),
+        };
+        db.init_schema().unwrap();
+
         let srv_id = db
             .upsert_server(&ServerInput {
                 id: None,
-                name: "Node".to_string(),
+                name: "LegacyNode".to_string(),
                 group_name: "默认".to_string(),
                 remark: String::new(),
                 host: "127.0.0.1".to_string(),
@@ -1501,38 +1501,74 @@ mod tests {
                 bt_via_ssh_tunnel: true,
                 bt_api_enabled: false,
                 bt_api_key: None,
-                gitea_enabled: true,
-                gitea_url: "http://127.0.0.1:3000".to_string(),
-                gitea_via_ssh_tunnel: true,
-                gitea_deploy_hint: String::new(),
-                gitea_token: None,
-                rmq_enabled: false,
-                rmq_url: String::new(),
+                rmq_enabled: true,
+                rmq_url: "http://127.0.0.1:15672".to_string(),
                 rmq_via_ssh_tunnel: true,
-                rmq_username: String::new(),
-                rmq_deploy_hint: String::new(),
+                rmq_username: "admin".to_string(),
+                rmq_deploy_hint: "rmq".to_string(),
                 rmq_password: None,
+                tags: vec![],
+                enabled_menus: None,
             })
             .unwrap();
 
-        let a1 = db
-            .upsert_gitea_account(None, srv_id, "常用普通号", "qianxiaer", "", "q@qq.com", false, false)
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO gitea_accounts (server_id, label, username, full_name, email, is_admin, is_active, created_at, updated_at)
+                 VALUES (?1, 'legacy', 'admin', 'Admin', 'a@example.com', 1, 1, 1, 1)",
+                params![srv_id],
+            )
             .unwrap();
-        let a2 = db
-            .upsert_gitea_account(None, srv_id, "管理员", "admin", "Admin", "a@qq.com", true, true)
+        }
+
+        let updated_id = db
+            .upsert_server(&ServerInput {
+                id: Some(srv_id),
+                name: "LegacyNodeUpdated".to_string(),
+                group_name: "默认".to_string(),
+                remark: "ok".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 22,
+                username: "root".to_string(),
+                auth_type: "password".to_string(),
+                key_path: String::new(),
+                ssh_key_id: None,
+                secret: None,
+                remember_secret: true,
+                connect_timeout_sec: 10,
+                keepalive_sec: 30,
+                poll_interval_sec: 10,
+                max_backoff_sec: 60,
+                auto_connect: true,
+                enabled: true,
+                bt_panel_url: String::new(),
+                bt_via_ssh_tunnel: true,
+                bt_api_enabled: false,
+                bt_api_key: None,
+                rmq_enabled: true,
+                rmq_url: "http://127.0.0.1:15672".to_string(),
+                rmq_via_ssh_tunnel: false,
+                rmq_username: "admin2".to_string(),
+                rmq_deploy_hint: "rmq2".to_string(),
+                rmq_password: None,
+                tags: vec!["测试".to_string()],
+                enabled_menus: None,
+            })
             .unwrap();
-        let list = db.list_gitea_accounts(srv_id).unwrap();
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].id, a2);
-        assert!(list[0].is_active);
+        assert_eq!(updated_id, srv_id);
 
-        db.set_active_gitea_account(srv_id, a1).unwrap();
-        let active = db.get_active_gitea_account(srv_id).unwrap().unwrap();
-        assert_eq!(active.username, "qianxiaer");
+        let srv = db.get_server(srv_id).unwrap().unwrap();
+        assert_eq!(srv.name, "LegacyNodeUpdated");
+        assert!(srv.rmq_enabled);
+        assert_eq!(srv.rmq_username, "admin2");
+        assert!(!srv.rmq_via_ssh_tunnel);
+        assert!(srv.created_at > 0);
+        assert!(srv.updated_at >= srv.created_at);
+        assert_eq!(db.list_servers().unwrap().len(), 1);
 
-        db.delete_gitea_account(srv_id, a1).unwrap();
-        let active2 = db.get_active_gitea_account(srv_id).unwrap().unwrap();
-        assert_eq!(active2.id, a2);
+        db.delete_server(srv_id).unwrap();
+        assert!(db.get_server(srv_id).unwrap().is_none());
     }
 
     #[test]
@@ -1562,17 +1598,14 @@ mod tests {
                 bt_via_ssh_tunnel: true,
                 bt_api_enabled: false,
                 bt_api_key: None,
-                gitea_enabled: false,
-                gitea_url: String::new(),
-                gitea_via_ssh_tunnel: true,
-                gitea_deploy_hint: String::new(),
-                gitea_token: None,
                 rmq_enabled: false,
                 rmq_url: String::new(),
                 rmq_via_ssh_tunnel: true,
                 rmq_username: String::new(),
                 rmq_deploy_hint: String::new(),
                 rmq_password: None,
+                tags: vec![],
+                enabled_menus: None,
             })
             .unwrap();
 
@@ -1617,5 +1650,76 @@ mod tests {
 
         db.delete_ssh_key(kid).unwrap();
         assert!(db.get_ssh_key(kid).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_server_tags_menus_reorder_and_legacy_sort_backfill() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE servers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                group_name TEXT NOT NULL DEFAULT '默认分组',
+                remark TEXT NOT NULL DEFAULT '',
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 22,
+                username TEXT NOT NULL DEFAULT 'root',
+                auth_type TEXT NOT NULL DEFAULT 'password',
+                key_path TEXT NOT NULL DEFAULT '',
+                ssh_key_id INTEGER,
+                remember_secret INTEGER NOT NULL DEFAULT 1,
+                connect_timeout_sec INTEGER NOT NULL DEFAULT 10,
+                keepalive_sec INTEGER NOT NULL DEFAULT 30,
+                poll_interval_sec INTEGER NOT NULL DEFAULT 10,
+                max_backoff_sec INTEGER NOT NULL DEFAULT 60,
+                auto_connect INTEGER NOT NULL DEFAULT 1,
+                host_fingerprint TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                os_info TEXT NOT NULL DEFAULT '',
+                has_docker INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO servers (name, group_name, host, created_at, updated_at) VALUES ('B-Srv', 'B组', '10.0.0.2', 1, 1);
+            INSERT INTO servers (name, group_name, host, created_at, updated_at) VALUES ('A-Srv', 'A组', '10.0.0.1', 1, 1);",
+        )
+        .unwrap();
+
+        let db = Database {
+            conn: Mutex::new(conn),
+        };
+        db.init_schema().unwrap();
+
+        let list = db.list_servers().unwrap();
+        assert_eq!(list.len(), 2);
+        // A组 应回填为 sort_order=1 排在第一位
+        assert_eq!(list[0].name, "A-Srv");
+        assert_eq!(list[0].sort_order, 1);
+        assert_eq!(list[1].name, "B-Srv");
+        assert_eq!(list[1].sort_order, 2);
+        assert!(list[0].enabled_menus.is_none());
+
+        // 拖拽重排为 [B, A]
+        let a_id = list[0].id;
+        let b_id = list[1].id;
+        db.reorder_servers(&[b_id, a_id]).unwrap();
+        let reordered = db.list_servers().unwrap();
+        assert_eq!(reordered[0].id, b_id);
+        assert_eq!(reordered[0].sort_order, 1);
+        assert_eq!(reordered[1].id, a_id);
+        assert_eq!(reordered[1].sort_order, 2);
+
+        // 更新标签与菜单并验证持久化及编辑不覆盖 sort_order
+        db.update_server_tags(b_id, &["核心".to_string(), " 宝塔 ".to_string(), "核心".to_string()])
+            .unwrap();
+        db.update_server_menus(b_id, Some(&["rabbitmq".to_string(), "invalid_key".to_string()]))
+            .unwrap();
+        let b_srv = db.get_server(b_id).unwrap().unwrap();
+        assert_eq!(b_srv.tags, vec!["核心".to_string(), "宝塔".to_string()]);
+        assert_eq!(
+            b_srv.enabled_menus,
+            Some(vec!["overview".to_string(), "rabbitmq".to_string()])
+        );
+        assert_eq!(b_srv.sort_order, 1);
     }
 }

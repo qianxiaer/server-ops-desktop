@@ -38,6 +38,7 @@ const props = defineProps<{
   visible?: boolean
   initialServerId?: number | null
   initialPath?: string | null
+  lockedServerId?: number | null
 }>()
 
 const emit = defineEmits<{
@@ -103,14 +104,18 @@ const deleteConfirmModal = ref<{
 })
 
 watch(
-  () => props.servers,
-  (list) => {
+  () => [props.servers, props.lockedServerId] as const,
+  ([list, locked]) => {
     if (
       props.initialServerId &&
       list.some((s) => s.id === props.initialServerId) &&
       targetId.value !== props.initialServerId
     ) {
       targetId.value = props.initialServerId
+      return
+    }
+    if (locked && list.some((s) => s.id === locked)) {
+      if (targetId.value !== locked) targetId.value = locked
       return
     }
     if (list.length > 0 && (!targetId.value || !list.some((s) => s.id === targetId.value))) {
@@ -690,7 +695,7 @@ function openBlankAreaMenu(ev: MouseEvent) {
         </div>
       </div>
       <div class="controls">
-        <select v-model="targetId" style="min-width: 220px">
+        <select v-if="!lockedServerId" v-model="targetId" style="min-width: 220px">
           <option v-if="servers.length === 0" :value="null">暂无可选节点</option>
           <option v-for="s in servers" :key="s.id" :value="s.id">{{ s.name }} ({{ s.host }})</option>
         </select>

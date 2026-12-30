@@ -3,7 +3,6 @@ mod database;
 mod db;
 mod docker;
 mod files;
-mod gitea;
 mod models;
 mod monitor;
 mod ops;
@@ -30,18 +29,13 @@ use crate::models::{
     BatchOpItemResult, BtAddDatabaseInput, BtDatabaseAccessInfo, BtDatabaseBackupItem,
     BtDatabaseListResult, BtDatabaseToolInfo, CommandExecResult, DockerComposeProject,
     DockerContainerInfo, DockerImageInfo, DockerListResult, DockerNetworkInfo, DockerOverview,
-    DockerVolumeInfo, FileListResult, GiteaAccount, GiteaBackupItem, GiteaBackupListResult,
-    GiteaCreateRepoInput, GiteaCreateUserInput, GiteaCronTask, GiteaDetectionResult,
-    GiteaHttpsSetupInput, GiteaHttpsSetupResult, GiteaHttpsStatus, GiteaOrgItem,
-    GiteaQuickConfigInput, GiteaRepoItem, GiteaSaveAccountInput, GiteaTestResult,
-    GiteaUpdateRepoInput, GiteaUpdateUserInput, GiteaUserItem, MetricSample, NodeRuntimeState,
-    OpsAuditLog,
+    DockerVolumeInfo, FileListResult, MetricSample, NodeRuntimeState, OpsAuditLog,
     PortOverviewResult, QuickCommand, QuickCommandInput, RmqBackupItem, RmqBackupListResult,
     RmqBindingItem, RmqConnectionItem, RmqCreateBindingInput, RmqCreateExchangeInput,
     RmqCreateQueueInput, RmqDetectionResult, RmqExchangeItem, RmqOverviewResult, RmqPeekMessage,
     RmqPermissionItem, RmqPublishInput, RmqQueueItem, RmqQuickConfigInput, RmqSetPermissionInput,
-    RmqTestResult, RmqUpsertUserInput, RmqUserItem, RmqVhostItem, ServerConfig,
-    ServerExportBundle, ServerExportItem, ServerInput, SshConfigCandidate,
+    RmqTestResult, RmqUpsertUserInput, RmqUserItem, RmqVhostItem, ServerCapabilityProbe,
+    ServerConfig, ServerExportBundle, ServerExportItem, ServerInput, SshConfigCandidate,
     ImportLegacyServerKeysResult, ImportRemoteKeyInput, LocalSshKeyCandidate,
     RemoteAuthorizedKeysResult, RemoteKeyGenerateInput, RemoteKeyPairItem,
     RemoteKeyPairsResult, RemoteUserInfo,
@@ -61,7 +55,6 @@ use crate::window_state::WindowStateManager;
 fn hydrate_server(state: &AppState, mut srv: ServerConfig) -> ServerConfig {
     srv.has_saved_secret = state.secrets.has_secret(&SecretStore::server_key(srv.id));
     srv.has_saved_bt_key = state.secrets.has_secret(&SecretStore::bt_api_key(srv.id));
-    srv.has_saved_gitea_token = gitea::resolve_active_gitea_token(state, srv.id).is_some();
     srv.has_saved_rmq_password = state.secrets.has_secret(&SecretStore::rmq_password(srv.id));
     srv.ssh_key_name = srv
         .ssh_key_id
@@ -116,14 +109,6 @@ async fn save_server(
         }
     }
 
-    if let Some(ref gt_tok) = input.gitea_token {
-        if !gt_tok.trim().is_empty() {
-            state
-                .secrets
-                .save_secret(&SecretStore::gitea_token(id), gt_tok.trim(), true)?;
-        }
-    }
-
     if let Some(ref rmq_pwd) = input.rmq_password {
         if !rmq_pwd.is_empty() {
             state
@@ -161,16 +146,8 @@ async fn save_server(
 #[tauri::command]
 async fn delete_server(state: State<'_, Arc<AppState>>, id: i64) -> Result<(), String> {
     state.ssh_pool.invalidate(id).await;
-    if let Ok(accs) = state.db.list_gitea_accounts(id) {
-        for acc in accs {
-            state
-                .secrets
-                .delete_secret(&SecretStore::gitea_account_token(id, acc.id));
-        }
-    }
     state.secrets.delete_secret(&SecretStore::server_key(id));
     state.secrets.delete_secret(&SecretStore::bt_api_key(id));
-    state.secrets.delete_secret(&SecretStore::gitea_token(id));
     state.secrets.delete_secret(&SecretStore::rmq_password(id));
     state.db.delete_server(id)?;
     if let Ok(mut rt) = state.runtimes.write() {
@@ -208,17 +185,14 @@ fn clone_server(state: State<'_, Arc<AppState>>, id: i64) -> Result<ServerConfig
         bt_via_ssh_tunnel: orig.bt_via_ssh_tunnel,
         bt_api_enabled: orig.bt_api_enabled,
         bt_api_key: None,
-        gitea_enabled: orig.gitea_enabled,
-        gitea_url: orig.gitea_url,
-        gitea_via_ssh_tunnel: orig.gitea_via_ssh_tunnel,
-        gitea_deploy_hint: orig.gitea_deploy_hint,
-        gitea_token: None,
         rmq_enabled: orig.rmq_enabled,
         rmq_url: orig.rmq_url,
         rmq_via_ssh_tunnel: orig.rmq_via_ssh_tunnel,
         rmq_username: orig.rmq_username,
         rmq_deploy_hint: orig.rmq_deploy_hint,
         rmq_password: None,
+        tags: orig.tags,
+        enabled_menus: orig.enabled_menus,
     })?;
     if let Some(sec) = state.secrets.get_secret(&SecretStore::server_key(id)) {
         let _ = state
@@ -229,11 +203,6 @@ fn clone_server(state: State<'_, Arc<AppState>>, id: i64) -> Result<ServerConfig
         let _ = state
             .secrets
             .save_secret(&SecretStore::bt_api_key(new_id), &bt_k, true);
-    }
-    if let Some(gt_t) = state.secrets.get_secret(&SecretStore::gitea_token(id)) {
-        let _ = state
-            .secrets
-            .save_secret(&SecretStore::gitea_token(new_id), &gt_t, true);
     }
     if let Some(rmq_p) = state.secrets.get_secret(&SecretStore::rmq_password(id)) {
         let _ = state
@@ -300,17 +269,15 @@ async fn test_server_connection(
         bt_via_ssh_tunnel: input.bt_via_ssh_tunnel,
         bt_api_enabled: input.bt_api_enabled,
         has_saved_bt_key: false,
-        gitea_enabled: input.gitea_enabled,
-        gitea_url: input.gitea_url,
-        gitea_via_ssh_tunnel: input.gitea_via_ssh_tunnel,
-        gitea_deploy_hint: input.gitea_deploy_hint,
-        has_saved_gitea_token: false,
         rmq_enabled: input.rmq_enabled,
         rmq_url: input.rmq_url,
         rmq_via_ssh_tunnel: input.rmq_via_ssh_tunnel,
         rmq_username: input.rmq_username,
         rmq_deploy_hint: input.rmq_deploy_hint,
         has_saved_rmq_password: false,
+        tags: input.tags,
+        sort_order: 0,
+        enabled_menus: input.enabled_menus,
         created_at: 0,
         updated_at: 0,
     };
@@ -377,17 +344,14 @@ fn import_ssh_candidates(
             bt_via_ssh_tunnel: true,
             bt_api_enabled: false,
             bt_api_key: None,
-            gitea_enabled: false,
-            gitea_url: String::new(),
-            gitea_via_ssh_tunnel: true,
-            gitea_deploy_hint: String::new(),
-            gitea_token: None,
             rmq_enabled: false,
             rmq_url: String::new(),
             rmq_via_ssh_tunnel: true,
             rmq_username: String::new(),
             rmq_deploy_hint: String::new(),
             rmq_password: None,
+            tags: Vec::new(),
+            enabled_menus: None,
         })?;
         imported += 1;
     }
@@ -421,15 +385,14 @@ fn export_servers_json(state: State<'_, Arc<AppState>>) -> Result<String, String
                 bt_panel_url: s.bt_panel_url,
                 bt_via_ssh_tunnel: s.bt_via_ssh_tunnel,
                 bt_api_enabled: s.bt_api_enabled,
-                gitea_enabled: s.gitea_enabled,
-                gitea_url: s.gitea_url,
-                gitea_via_ssh_tunnel: s.gitea_via_ssh_tunnel,
-                gitea_deploy_hint: s.gitea_deploy_hint,
                 rmq_enabled: s.rmq_enabled,
                 rmq_url: s.rmq_url,
                 rmq_via_ssh_tunnel: s.rmq_via_ssh_tunnel,
                 rmq_username: s.rmq_username,
                 rmq_deploy_hint: s.rmq_deploy_hint,
+                tags: s.tags,
+                sort_order: s.sort_order,
+                enabled_menus: s.enabled_menus,
             })
             .collect(),
     };
@@ -465,17 +428,14 @@ fn import_servers_json(state: State<'_, Arc<AppState>>, json_str: String) -> Res
             bt_via_ssh_tunnel: s.bt_via_ssh_tunnel,
             bt_api_enabled: s.bt_api_enabled,
             bt_api_key: None,
-            gitea_enabled: s.gitea_enabled,
-            gitea_url: s.gitea_url,
-            gitea_via_ssh_tunnel: s.gitea_via_ssh_tunnel,
-            gitea_deploy_hint: s.gitea_deploy_hint,
-            gitea_token: None,
             rmq_enabled: s.rmq_enabled,
             rmq_url: s.rmq_url,
             rmq_via_ssh_tunnel: s.rmq_via_ssh_tunnel,
             rmq_username: s.rmq_username,
             rmq_deploy_hint: s.rmq_deploy_hint,
             rmq_password: None,
+            tags: s.tags,
+            enabled_menus: s.enabled_menus,
         })?;
         count += 1;
     }
@@ -1338,349 +1298,169 @@ async fn bt_db_delete(
 }
 
 #[tauri::command]
-fn gitea_save_quick_config(
+fn reorder_servers(
     state: State<'_, Arc<AppState>>,
-    input: GiteaQuickConfigInput,
+    ordered_ids: Vec<i64>,
+) -> Result<Vec<ServerConfig>, String> {
+    state.db.reorder_servers(&ordered_ids)?;
+    let list = state.db.list_servers()?;
+    Ok(list
+        .into_iter()
+        .map(|s| hydrate_server(state.inner(), s))
+        .collect())
+}
+
+#[tauri::command]
+fn update_server_tags(
+    state: State<'_, Arc<AppState>>,
+    server_id: i64,
+    tags: Vec<String>,
 ) -> Result<ServerConfig, String> {
-    let url = input.gitea_url.trim();
-    if input.gitea_enabled && !url.is_empty() {
-        gitea::parse_gitea_url(url)?;
-    }
-    state.db.update_server_gitea_config(
-        input.server_id,
-        input.gitea_enabled,
-        url,
-        input.gitea_via_ssh_tunnel,
-        &input.gitea_deploy_hint,
-    )?;
-    if let Some(ref tok) = input.gitea_token {
-        let trimmed = tok.trim();
-        if !trimmed.is_empty() {
-            state.secrets.save_secret(
-                &SecretStore::gitea_token(input.server_id),
-                trimmed,
-                true,
-            )?;
-            if let Ok(Some(active_acc)) = state.db.get_active_gitea_account(input.server_id) {
-                let _ = state.secrets.save_secret(
-                    &SecretStore::gitea_account_token(input.server_id, active_acc.id),
-                    trimmed,
-                    true,
-                );
-            }
-        }
-    }
+    state.db.update_server_tags(server_id, &tags)?;
     let srv = state
         .db
-        .get_server(input.server_id)?
+        .get_server(server_id)?
         .ok_or_else(|| "服务器节点不存在".to_string())?;
     Ok(hydrate_server(state.inner(), srv))
 }
 
 #[tauri::command]
-async fn gitea_detect(
+fn update_server_menus(
     state: State<'_, Arc<AppState>>,
     server_id: i64,
-) -> Result<GiteaDetectionResult, String> {
-    gitea::detect(state.inner(), server_id).await
+    enabled_menus: Option<Vec<String>>,
+) -> Result<ServerConfig, String> {
+    state
+        .db
+        .update_server_menus(server_id, enabled_menus.as_deref())?;
+    let srv = state
+        .db
+        .get_server(server_id)?
+        .ok_or_else(|| "服务器节点不存在".to_string())?;
+    Ok(hydrate_server(state.inner(), srv))
 }
 
 #[tauri::command]
-async fn gitea_test_connection(
+async fn probe_server_capabilities(
     state: State<'_, Arc<AppState>>,
     server_id: i64,
-    gitea_url: String,
-    via_ssh_tunnel: bool,
-    gitea_token: Option<String>,
-) -> Result<GiteaTestResult, String> {
-    gitea::test_connection(
-        state.inner(),
-        server_id,
-        &gitea_url,
-        via_ssh_tunnel,
-        gitea_token.as_deref(),
-    )
-    .await
-}
+) -> Result<ServerCapabilityProbe, String> {
+    let srv = state
+        .db
+        .get_server(server_id)?
+        .ok_or_else(|| "服务器节点不存在".to_string())?;
 
-#[tauri::command]
-async fn gitea_current_user(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-) -> Result<GiteaUserItem, String> {
-    gitea::get_current_user(state.inner(), server_id).await
-}
+    let script = r#"export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/rabbitmq/sbin:/opt/bitnami/rabbitmq/sbin"
+HAS_DOCKER=0
+if command -v docker >/dev/null 2>&1; then
+  if docker info >/dev/null 2>&1 || [ -S /var/run/docker.sock ]; then
+    HAS_DOCKER=1
+  fi
+fi
 
-#[tauri::command]
-async fn gitea_list_accounts(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-) -> Result<Vec<GiteaAccount>, String> {
-    gitea::list_accounts(state.inner(), server_id).await
-}
+HAS_BAOTA=0
+if [ -d /www/server/panel ] || command -v bt >/dev/null 2>&1; then
+  HAS_BAOTA=1
+fi
 
-#[tauri::command]
-async fn gitea_save_account(
-    state: State<'_, Arc<AppState>>,
-    input: GiteaSaveAccountInput,
-) -> Result<GiteaAccount, String> {
-    gitea::save_account(state.inner(), &input).await
-}
+HAS_DATABASE=0
+if [ "$HAS_BAOTA" = "1" ] || command -v mysql >/dev/null 2>&1 || command -v mysqld >/dev/null 2>&1 || command -v redis-server >/dev/null 2>&1 || command -v psql >/dev/null 2>&1 || command -v mongod >/dev/null 2>&1; then
+  HAS_DATABASE=1
+elif [ "$HAS_DOCKER" = "1" ]; then
+  if docker ps -a --format '{{.Names}}\t{{.Image}}' 2>/dev/null | grep -iqE 'mysql|mariadb|postgres|redis|mongo'; then
+    HAS_DATABASE=1
+  fi
+fi
 
-#[tauri::command]
-fn gitea_switch_account(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    account_id: i64,
-) -> Result<Vec<GiteaAccount>, String> {
-    gitea::switch_account(state.inner(), server_id, account_id)
-}
+HAS_RABBITMQ=0
+if [ "$HAS_DOCKER" = "1" ]; then
+  if docker ps -a --format '{{.Names}}\t{{.Image}}' 2>/dev/null | awk -F'\t' 'tolower($1) ~ /rabbitmq/ || tolower($2) ~ /rabbitmq/ { if (tolower($1) !~ /exporter|prometheus/ && tolower($2) !~ /exporter|prometheus/) { found=1; exit } } END { exit !found }'; then
+    HAS_RABBITMQ=1
+  fi
+fi
+if [ "$HAS_RABBITMQ" = "0" ] && command -v systemctl >/dev/null 2>&1; then
+  if systemctl list-units --type=service --all --no-pager --no-legend 2>/dev/null | grep -iq 'rabbitmq' || systemctl list-unit-files --type=service --no-pager --no-legend 2>/dev/null | grep -iq 'rabbitmq'; then
+    HAS_RABBITMQ=1
+  fi
+fi
+if [ "$HAS_RABBITMQ" = "0" ]; then
+  if command -v rabbitmqctl >/dev/null 2>&1 || [ -x /etc/init.d/rabbitmq-server ] || (pgrep -fa 'beam\.smp' 2>/dev/null | grep -iq 'rabbit'); then
+    HAS_RABBITMQ=1
+  fi
+fi
 
-#[tauri::command]
-fn gitea_delete_account(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    account_id: i64,
-) -> Result<Vec<GiteaAccount>, String> {
-    gitea::delete_account(state.inner(), server_id, account_id)
-}
+echo "HAS_DOCKER=$HAS_DOCKER"
+echo "HAS_BAOTA=$HAS_BAOTA"
+echo "HAS_DATABASE=$HAS_DATABASE"
+echo "HAS_RABBITMQ=$HAS_RABBITMQ"
+"#;
 
-#[tauri::command]
-async fn gitea_service_action(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    action: String,
-) -> Result<CommandExecResult, String> {
-    gitea::service_action(state.inner(), server_id, &action).await
-}
-
-#[tauri::command]
-async fn gitea_logs(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    lines: u32,
-    filter: String,
-) -> Result<String, String> {
-    gitea::get_logs(state.inner(), server_id, lines, &filter).await
-}
-
-#[tauri::command]
-async fn gitea_doctor(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-) -> Result<CommandExecResult, String> {
-    gitea::run_doctor(state.inner(), server_id).await
-}
-
-#[tauri::command]
-async fn gitea_list_repos(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    query: String,
-    limit: usize,
-) -> Result<Vec<GiteaRepoItem>, String> {
-    gitea::list_repos(state.inner(), server_id, &query, limit).await
-}
-
-#[tauri::command]
-async fn gitea_create_repo(
-    state: State<'_, Arc<AppState>>,
-    input: GiteaCreateRepoInput,
-) -> Result<GiteaRepoItem, String> {
-    gitea::create_repo(state.inner(), &input).await
-}
-
-#[tauri::command]
-async fn gitea_update_repo(
-    state: State<'_, Arc<AppState>>,
-    input: GiteaUpdateRepoInput,
-) -> Result<GiteaRepoItem, String> {
-    gitea::update_repo(state.inner(), &input).await
-}
-
-#[tauri::command]
-async fn gitea_sync_mirror(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    owner: String,
-    repo: String,
-) -> Result<String, String> {
-    gitea::sync_mirror(state.inner(), server_id, &owner, &repo).await
-}
-
-#[tauri::command]
-async fn gitea_delete_repo(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    owner: String,
-    repo: String,
-) -> Result<String, String> {
-    gitea::delete_repo(state.inner(), server_id, &owner, &repo).await
-}
-
-#[tauri::command]
-async fn gitea_list_users(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-) -> Result<Vec<GiteaUserItem>, String> {
-    gitea::list_users(state.inner(), server_id).await
-}
-
-#[tauri::command]
-async fn gitea_cli_list_users(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-) -> Result<Vec<GiteaUserItem>, String> {
-    gitea::cli_list_users(state.inner(), server_id).await
-}
-
-#[tauri::command]
-async fn gitea_create_user(
-    state: State<'_, Arc<AppState>>,
-    input: GiteaCreateUserInput,
-    use_cli: bool,
-) -> Result<String, String> {
-    if use_cli {
-        gitea::cli_create_user(state.inner(), &input).await
-    } else {
-        let u = gitea::create_user(state.inner(), &input).await?;
-        Ok(format!("已创建用户 {}", u.login))
+    let res = run_ssh_ops_with_timeout(state.inner(), server_id, script, "ops", false, 20).await?;
+    let mut has_docker = false;
+    let mut has_baota = false;
+    let mut has_database = false;
+    let mut has_rabbitmq = false;
+    for line in res.stdout.lines() {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            let yes = v.trim() == "1";
+            match k.trim() {
+                "HAS_DOCKER" => has_docker = yes,
+                "HAS_BAOTA" => has_baota = yes,
+                "HAS_DATABASE" => has_database = yes,
+                "HAS_RABBITMQ" => has_rabbitmq = yes,
+                _ => {}
+            }
+        }
     }
-}
 
-#[tauri::command]
-async fn gitea_update_user(
-    state: State<'_, Arc<AppState>>,
-    input: GiteaUpdateUserInput,
-) -> Result<GiteaUserItem, String> {
-    gitea::update_user(state.inner(), &input).await
-}
+    if srv.has_docker != has_docker {
+        let _ = state.db.update_server_env(server_id, &srv.os_info, has_docker);
+    }
 
-#[tauri::command]
-async fn gitea_delete_user(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    username: String,
-    purge: bool,
-) -> Result<String, String> {
-    gitea::delete_user(state.inner(), server_id, &username, purge).await
-}
+    let enable_database = has_database || srv.bt_api_enabled;
+    let enable_rabbitmq = has_rabbitmq || srv.rmq_enabled;
 
-#[tauri::command]
-async fn gitea_cli_change_password(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    username: String,
-    new_password: String,
-) -> Result<String, String> {
-    gitea::cli_change_password(state.inner(), server_id, &username, &new_password).await
-}
+    let mut recommended = Vec::new();
+    for key in crate::db::VALID_SERVER_MENUS {
+        let include = match *key {
+            "docker" => has_docker,
+            "database" => enable_database,
+            "rabbitmq" => enable_rabbitmq,
+            _ => true,
+        };
+        if include {
+            recommended.push((*key).to_string());
+        }
+    }
 
-#[tauri::command]
-async fn gitea_list_orgs(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-) -> Result<Vec<GiteaOrgItem>, String> {
-    gitea::list_orgs(state.inner(), server_id).await
-}
+    let mut detected_parts = Vec::new();
+    if has_docker {
+        detected_parts.push("Docker");
+    }
+    if has_baota {
+        detected_parts.push("宝塔面板");
+    }
+    if has_database {
+        detected_parts.push("数据库");
+    }
+    if has_rabbitmq {
+        detected_parts.push("RabbitMQ");
+    }
 
-#[tauri::command]
-async fn gitea_create_org(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    username: String,
-    full_name: String,
-    description: String,
-    visibility: String,
-) -> Result<GiteaOrgItem, String> {
-    gitea::create_org(
-        state.inner(),
-        server_id,
-        &username,
-        &full_name,
-        &description,
-        &visibility,
-    )
-    .await
-}
+    let summary = if detected_parts.is_empty() {
+        "未检测到 Docker / 数据库 / RabbitMQ，已推荐基础服务器运维菜单".to_string()
+    } else {
+        format!("检测到：{}，已自动勾选对应菜单", detected_parts.join("、"))
+    };
 
-#[tauri::command]
-async fn gitea_list_cron(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-) -> Result<Vec<GiteaCronTask>, String> {
-    gitea::list_cron(state.inner(), server_id).await
-}
-
-#[tauri::command]
-async fn gitea_run_cron(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    task_name: String,
-) -> Result<String, String> {
-    gitea::run_cron(state.inner(), server_id, &task_name).await
-}
-
-#[tauri::command]
-async fn gitea_list_backups(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    backup_dir: Option<String>,
-) -> Result<GiteaBackupListResult, String> {
-    gitea::list_backups(state.inner(), server_id, backup_dir.as_deref()).await
-}
-
-#[tauri::command]
-async fn gitea_create_backup(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    backup_dir: Option<String>,
-) -> Result<GiteaBackupItem, String> {
-    gitea::create_backup(state.inner(), server_id, backup_dir.as_deref()).await
-}
-
-#[tauri::command]
-async fn gitea_delete_backup(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    backup_dir: Option<String>,
-    filename: String,
-) -> Result<String, String> {
-    gitea::delete_backup(state.inner(), server_id, backup_dir.as_deref(), &filename).await
-}
-
-#[tauri::command]
-async fn gitea_https_status(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    domain: Option<String>,
-) -> Result<GiteaHttpsStatus, String> {
-    gitea::https_status(state.inner(), server_id, domain.as_deref()).await
-}
-
-#[tauri::command]
-async fn gitea_setup_https(
-    state: State<'_, Arc<AppState>>,
-    input: GiteaHttpsSetupInput,
-) -> Result<GiteaHttpsSetupResult, String> {
-    gitea::setup_https(state.inner(), &input).await
-}
-
-#[tauri::command]
-async fn gitea_renew_https(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-    domain: String,
-) -> Result<GiteaHttpsSetupResult, String> {
-    gitea::renew_https(state.inner(), server_id, &domain).await
-}
-
-#[tauri::command]
-async fn gitea_restore_nginx_backup(
-    state: State<'_, Arc<AppState>>,
-    server_id: i64,
-) -> Result<String, String> {
-    gitea::restore_nginx_backup(state.inner(), server_id).await
+    Ok(ServerCapabilityProbe {
+        has_docker,
+        has_baota,
+        has_database,
+        has_rabbitmq,
+        recommended_menus: recommended,
+        summary,
+    })
 }
 
 #[tauri::command]
@@ -2413,6 +2193,10 @@ pub fn run() {
             save_server,
             delete_server,
             clone_server,
+            reorder_servers,
+            update_server_tags,
+            update_server_menus,
+            probe_server_capabilities,
             reset_server_fingerprint,
             test_server_connection,
             scan_local_ssh_config,
@@ -2488,39 +2272,6 @@ pub fn run() {
             bt_db_table_tool,
             bt_db_sync,
             bt_db_delete,
-            gitea_save_quick_config,
-            gitea_detect,
-            gitea_test_connection,
-            gitea_current_user,
-            gitea_list_accounts,
-            gitea_save_account,
-            gitea_switch_account,
-            gitea_delete_account,
-            gitea_service_action,
-            gitea_logs,
-            gitea_doctor,
-            gitea_list_repos,
-            gitea_create_repo,
-            gitea_update_repo,
-            gitea_sync_mirror,
-            gitea_delete_repo,
-            gitea_list_users,
-            gitea_cli_list_users,
-            gitea_create_user,
-            gitea_update_user,
-            gitea_delete_user,
-            gitea_cli_change_password,
-            gitea_list_orgs,
-            gitea_create_org,
-            gitea_list_cron,
-            gitea_run_cron,
-            gitea_list_backups,
-            gitea_create_backup,
-            gitea_delete_backup,
-            gitea_https_status,
-            gitea_setup_https,
-            gitea_renew_https,
-            gitea_restore_nginx_backup,
             rmq_save_quick_config,
             rmq_detect,
             rmq_test_connection,

@@ -40,6 +40,7 @@ import { copyToClipboard } from '../utils/clipboard'
 const props = defineProps<{
   servers: ServerConfig[]
   visible?: boolean
+  lockedServerId?: number | null
 }>()
 
 const emit = defineEmits<{
@@ -141,8 +142,12 @@ const deleteModal = ref({
 })
 
 watch(
-  () => props.servers,
-  (list) => {
+  () => [props.servers, props.lockedServerId] as const,
+  ([list, locked]) => {
+    if (locked && list.some((s) => s.id === locked)) {
+      if (targetId.value !== locked) targetId.value = locked
+      return
+    }
     if (list.length > 0 && (!targetId.value || !list.some((s) => s.id === targetId.value))) {
       targetId.value = list[0].id
     }
@@ -803,7 +808,7 @@ function openDbMenu(it: BtDatabaseItem, ev: MouseEvent, fromButton = false) {
         </div>
       </div>
       <div class="controls">
-        <select v-model="targetId" style="min-width: 220px">
+        <select v-if="!lockedServerId" v-model="targetId" style="min-width: 220px">
           <option v-if="servers.length === 0" :value="null">暂无可选节点</option>
           <option v-for="s in servers" :key="s.id" :value="s.id">{{ s.name }} ({{ s.host }})</option>
         </select>

@@ -39,14 +39,6 @@ impl SecretStore {
         format!("server:{}:bt_api_key", server_id)
     }
 
-    pub fn gitea_token(server_id: i64) -> String {
-        format!("server:{}:gitea_token", server_id)
-    }
-
-    pub fn gitea_account_token(server_id: i64, account_id: i64) -> String {
-        format!("server:{}:gitea_account:{}:token", server_id, account_id)
-    }
-
     pub fn rmq_password(server_id: i64) -> String {
         format!("server:{}:rmq_password", server_id)
     }

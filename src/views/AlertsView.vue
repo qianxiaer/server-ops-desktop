@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { Bell, Plus, Send, Trash2 } from 'lucide-vue-next'
 import type { AlertChannel, AlertChannelInput, AlertEvent, AlertRule, AlertRuleInput, ServerConfig } from '../api/tauri'
 import { api } from '../api/tauri'
 import { formatDateTime } from '../utils/format'
 
-defineProps<{
+const props = defineProps<{
   servers: ServerConfig[]
   events: AlertEvent[]
+  lockedServerId?: number | null
 }>()
 
 const emit = defineEmits<{
@@ -15,9 +16,20 @@ const emit = defineEmits<{
 }>()
 
 const subTab = ref<'rules' | 'channels' | 'history'>('rules')
+const onlyCurrentServer = ref(true)
 const rules = ref<AlertRule[]>([])
 const channels = ref<AlertChannel[]>([])
 const toastMsg = ref('')
+
+const visibleRules = computed(() => {
+  if (!props.lockedServerId || !onlyCurrentServer.value) return rules.value
+  return rules.value.filter((r) => r.serverId === null || r.serverId === props.lockedServerId)
+})
+
+const visibleEvents = computed(() => {
+  if (!props.lockedServerId || !onlyCurrentServer.value) return props.events
+  return props.events.filter((e) => e.serverId === props.lockedServerId)
+})
 
 const showRuleModal = ref(false)
 const ruleForm = ref<AlertRuleInput>({
@@ -60,7 +72,7 @@ onMounted(loadAll)
 function openAddRule() {
   ruleForm.value = {
     id: null,
-    serverId: null,
+    serverId: props.lockedServerId ?? null,
     name: '',
     metricType: 'cpu',
     threshold: 85,
@@ -193,7 +205,7 @@ function chTypeText(t: string) {
       </div>
       <div class="tabs">
         <button class="btn" :class="{ 'btn-primary': subTab === 'rules' }" @click="subTab = 'rules'">
-          告警规则 ({{ rules.length }})
+          告警规则 ({{ visibleRules.length }})
         </button>
         <button class="btn" :class="{ 'btn-primary': subTab === 'channels' }" @click="subTab = 'channels'">
           通知渠道 ({{ channels.length }})
@@ -203,7 +215,7 @@ function chTypeText(t: string) {
           :class="{ 'btn-primary': subTab === 'history' }"
           @click="subTab = 'history'; emit('refresh-events')"
         >
-          告警历史 ({{ events.length }})
+          告警历史 ({{ visibleEvents.length }})
         </button>
       </div>
     </div>
@@ -217,7 +229,16 @@ function chTypeText(t: string) {
     <div v-if="subTab === 'rules'" class="card panel">
       <div class="panel-head">
         <span>监控规则列表</span>
-        <button class="btn btn-primary btn-sm" @click="openAddRule"><Plus :size="13" /> 新建规则</button>
+        <div class="row-actions">
+          <button
+            v-if="lockedServerId"
+            class="btn btn-sm"
+            @click="onlyCurrentServer = !onlyCurrentServer"
+          >
+            {{ onlyCurrentServer ? '仅看当前节点（含全局）' : '显示全部节点' }}
+          </button>
+          <button class="btn btn-primary btn-sm" @click="openAddRule"><Plus :size="13" /> 新建规则</button>
+        </div>
       </div>
       <table class="tbl">
         <thead>
@@ -232,10 +253,10 @@ function chTypeText(t: string) {
           </tr>
         </thead>
         <tbody>
-          <tr v-if="rules.length === 0">
+          <tr v-if="visibleRules.length === 0">
             <td colspan="7" class="empty-cell">暂无告警规则，点击右上角「新建规则」。</td>
           </tr>
-          <tr v-for="r in rules" :key="r.id">
+          <tr v-for="r in visibleRules" :key="r.id">
             <td><strong>{{ r.name }}</strong></td>
             <td>{{ r.serverId ? servers.find((s) => s.id === r.serverId)?.name || `#${r.serverId}` : '全部节点' }}</td>
             <td class="tabular">
@@ -301,7 +322,16 @@ function chTypeText(t: string) {
     <div v-if="subTab === 'history'" class="card panel">
       <div class="panel-head">
         <span><Bell :size="14" style="vertical-align: -2px" /> 近期告警触发与恢复流水</span>
-        <button class="btn btn-sm" @click="emit('refresh-events')">刷新</button>
+        <div class="row-actions">
+          <button
+            v-if="lockedServerId"
+            class="btn btn-sm"
+            @click="onlyCurrentServer = !onlyCurrentServer"
+          >
+            {{ onlyCurrentServer ? '仅看当前节点' : '显示全部节点' }}
+          </button>
+          <button class="btn btn-sm" @click="emit('refresh-events')">刷新</button>
+        </div>
       </div>
       <table class="tbl">
         <thead>
@@ -315,10 +345,10 @@ function chTypeText(t: string) {
           </tr>
         </thead>
         <tbody>
-          <tr v-if="events.length === 0">
+          <tr v-if="visibleEvents.length === 0">
             <td colspan="6" class="empty-cell">暂无告警历史记录。</td>
           </tr>
-          <tr v-for="ev in events" :key="ev.id">
+          <tr v-for="ev in visibleEvents" :key="ev.id">
             <td class="tabular">{{ formatDateTime(ev.triggeredAt) }}</td>
             <td>
               <span class="badge" :class="ev.state === 'firing' ? 'badge-danger' : 'badge-ok'">

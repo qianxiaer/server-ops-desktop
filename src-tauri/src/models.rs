@@ -31,17 +31,18 @@ pub struct ServerConfig {
     pub bt_via_ssh_tunnel: bool,
     pub bt_api_enabled: bool,
     pub has_saved_bt_key: bool,
-    pub gitea_enabled: bool,
-    pub gitea_url: String,
-    pub gitea_via_ssh_tunnel: bool,
-    pub gitea_deploy_hint: String,
-    pub has_saved_gitea_token: bool,
     pub rmq_enabled: bool,
     pub rmq_url: String,
     pub rmq_via_ssh_tunnel: bool,
     pub rmq_username: String,
     pub rmq_deploy_hint: String,
     pub has_saved_rmq_password: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub enabled_menus: Option<Vec<String>>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -77,16 +78,6 @@ pub struct ServerInput {
     #[serde(default)]
     pub bt_api_key: Option<String>,
     #[serde(default)]
-    pub gitea_enabled: bool,
-    #[serde(default)]
-    pub gitea_url: String,
-    #[serde(default = "default_true")]
-    pub gitea_via_ssh_tunnel: bool,
-    #[serde(default)]
-    pub gitea_deploy_hint: String,
-    #[serde(default)]
-    pub gitea_token: Option<String>,
-    #[serde(default)]
     pub rmq_enabled: bool,
     #[serde(default)]
     pub rmq_url: String,
@@ -98,6 +89,10 @@ pub struct ServerInput {
     pub rmq_deploy_hint: String,
     #[serde(default)]
     pub rmq_password: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub enabled_menus: Option<Vec<String>>,
 }
 
 fn default_true() -> bool {
@@ -160,14 +155,6 @@ pub struct ServerExportItem {
     #[serde(default)]
     pub bt_api_enabled: bool,
     #[serde(default)]
-    pub gitea_enabled: bool,
-    #[serde(default)]
-    pub gitea_url: String,
-    #[serde(default = "default_true")]
-    pub gitea_via_ssh_tunnel: bool,
-    #[serde(default)]
-    pub gitea_deploy_hint: String,
-    #[serde(default)]
     pub rmq_enabled: bool,
     #[serde(default)]
     pub rmq_url: String,
@@ -177,6 +164,12 @@ pub struct ServerExportItem {
     pub rmq_username: String,
     #[serde(default)]
     pub rmq_deploy_hint: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub enabled_menus: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -707,240 +700,6 @@ pub struct BtAddDatabaseInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct GiteaIniEntry {
-    pub section: String,
-    pub key: String,
-    pub value: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaConfigSummary {
-    pub root_url: String,
-    pub domain: String,
-    pub http_port: String,
-    pub ssh_port: String,
-    pub db_type: String,
-    pub disable_registration: String,
-    pub lfs_enabled: String,
-    pub run_user: String,
-    pub repo_root: String,
-    pub app_data_path: String,
-    pub extra_safe_entries: Vec<GiteaIniEntry>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaDetectionResult {
-    pub detected: bool,
-    pub deploy_mode: String, // "docker" | "systemd" | "none"
-    pub running: bool,
-    pub status_text: String,
-    pub version: String,
-    pub container_id: String,
-    pub container_name: String,
-    pub container_image: String,
-    pub compose_project: String,
-    pub compose_workdir: String,
-    pub service_unit: String,
-    pub binary_path: String,
-    pub run_user: String,
-    pub app_ini_path: String,
-    pub host_data_dir: String,
-    pub repo_dir: String,
-    pub repo_disk_usage: String,
-    pub http_port: u16,
-    pub suggested_url: String,
-    pub config: GiteaConfigSummary,
-    pub notes: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaTestResult {
-    pub ok: bool,
-    pub message: String,
-    pub version: String,
-    pub username: String,
-    pub full_name: String,
-    pub email: String,
-    pub is_admin: bool,
-    pub latency_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaRepoItem {
-    pub id: i64,
-    pub owner: String,
-    pub name: String,
-    pub full_name: String,
-    pub description: String,
-    pub private: bool,
-    pub fork: bool,
-    pub mirror: bool,
-    pub archived: bool,
-    pub empty: bool,
-    pub default_branch: String,
-    pub size_kb: u64,
-    pub stars_count: u64,
-    pub forks_count: u64,
-    pub open_issues_count: u64,
-    pub html_url: String,
-    pub clone_url: String,
-    pub ssh_url: String,
-    pub updated_at: String,
-    #[serde(default)]
-    pub relation: String,
-    #[serde(default)]
-    pub can_admin: bool,
-    #[serde(default)]
-    pub can_push: bool,
-    #[serde(default)]
-    pub can_pull: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaCreateRepoInput {
-    pub server_id: i64,
-    pub owner_org: String,
-    pub name: String,
-    pub description: String,
-    pub private: bool,
-    pub auto_init: bool,
-    pub default_branch: String,
-    pub gitignores: String,
-    pub license: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaUpdateRepoInput {
-    pub server_id: i64,
-    pub owner: String,
-    pub repo: String,
-    pub description: Option<String>,
-    pub private: Option<bool>,
-    pub archived: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaUserItem {
-    pub id: i64,
-    pub login: String,
-    pub full_name: String,
-    pub email: String,
-    pub is_admin: bool,
-    pub active: bool,
-    pub prohibit_login: bool,
-    pub restricted: bool,
-    pub last_login: String,
-    pub created: String,
-    pub source: String, // "api" | "cli"
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaCreateUserInput {
-    pub server_id: i64,
-    pub username: String,
-    pub email: String,
-    pub password: String,
-    pub full_name: String,
-    pub is_admin: bool,
-    pub must_change_password: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaUpdateUserInput {
-    pub server_id: i64,
-    pub username: String,
-    pub email: Option<String>,
-    pub password: Option<String>,
-    pub active: Option<bool>,
-    pub is_admin: Option<bool>,
-    pub prohibit_login: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaOrgItem {
-    pub id: i64,
-    pub username: String,
-    pub full_name: String,
-    pub description: String,
-    pub visibility: String,
-    pub website: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaCronTask {
-    pub name: String,
-    pub schedule: String,
-    pub next: String,
-    pub prev: String,
-    pub exec_times: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaBackupItem {
-    pub filename: String,
-    pub full_path: String,
-    pub size_bytes: u64,
-    pub mtime: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaBackupListResult {
-    pub backup_dir: String,
-    pub items: Vec<GiteaBackupItem>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaQuickConfigInput {
-    pub server_id: i64,
-    pub gitea_enabled: bool,
-    pub gitea_url: String,
-    pub gitea_via_ssh_tunnel: bool,
-    pub gitea_deploy_hint: String,
-    pub gitea_token: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaAccount {
-    pub id: i64,
-    pub server_id: i64,
-    pub label: String,
-    pub username: String,
-    pub full_name: String,
-    pub email: String,
-    pub is_admin: bool,
-    pub is_active: bool,
-    pub has_token: bool,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaSaveAccountInput {
-    pub id: Option<i64>,
-    pub server_id: i64,
-    pub label: String,
-    pub token: Option<String>,
-    pub set_active: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
 pub struct RmqDetectionResult {
     pub detected: bool,
     pub deploy_mode: String, // "docker" | "systemd" | "none"
@@ -1214,63 +973,6 @@ pub struct RmqQuickConfigInput {
     pub rmq_username: String,
     pub rmq_deploy_hint: String,
     pub rmq_password: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaHttpsStatus {
-    pub domain: String,
-    pub port80_owner: String,
-    pub port443_owner: String,
-    pub nginx_detected: bool,
-    pub nginx_bin: String,
-    pub nginx_version: String,
-    pub nginx_vhost_dir: String,
-    pub nginx_conf_path: String,
-    pub nginx_conf_exists: bool,
-    pub acme_installed: bool,
-    pub acme_bin: String,
-    pub cert_exists: bool,
-    pub cert_path: String,
-    pub cert_issuer: String,
-    pub cert_subject: String,
-    pub cert_not_before: String,
-    pub cert_not_after: String,
-    pub days_remaining: Option<i64>,
-    pub gitea_http_port: u16,
-    pub gitea_root_url: String,
-    pub gitea_app_ini_path: String,
-    pub dns_resolved_ips: String,
-    pub pending_ip_backup: String,
-    pub upstream_probe: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaHttpsSetupInput {
-    pub server_id: i64,
-    pub domain: String,
-    pub email: String,
-    pub upstream_port: u16,
-    pub client_max_body_mb: u32,
-    pub update_gitea_ini: bool,
-    pub force_renew: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct GiteaHttpsSetupResult {
-    pub ok: bool,
-    pub error: String,
-    pub domain: String,
-    pub https_url: String,
-    pub nginx_conf_path: String,
-    pub cert_path: String,
-    pub cert_not_after: String,
-    pub days_remaining: Option<i64>,
-    pub gitea_ini_updated: bool,
-    pub gitea_restarted: bool,
-    pub logs: String,
 }
 
 // ───────────────────────── SSH 密钥管理模块模型 ─────────────────────────
@@ -1605,4 +1307,15 @@ pub struct ImportLegacyServerKeysResult {
     pub bound_count: usize,
     pub skipped_count: usize,
     pub messages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerCapabilityProbe {
+    pub has_docker: bool,
+    pub has_baota: bool,
+    pub has_database: bool,
+    pub has_rabbitmq: bool,
+    pub recommended_menus: Vec<String>,
+    pub summary: String,
 }

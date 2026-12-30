@@ -46,6 +46,7 @@ const props = defineProps<{
   servers: ServerConfig[]
   runtimes: Record<number, NodeRuntimeState>
   visible?: boolean
+  lockedServerId?: number | null
 }>()
 
 const emit = defineEmits<{
@@ -617,8 +618,18 @@ const fixingPairName = ref('')
 let didAutoInitRemote = false
 
 watch(
-  () => props.servers,
-  (list) => {
+  () => [props.servers, props.lockedServerId] as const,
+  ([list, locked], prev) => {
+    const prevLocked = prev?.[1]
+    if (locked && list.some((s) => s.id === locked)) {
+      if (remoteServerId.value !== locked) remoteServerId.value = locked
+      if (secServerId.value !== locked) secServerId.value = locked
+      if (!prevLocked && !didAutoInitRemote) {
+        didAutoInitRemote = true
+        subTab.value = 'remote'
+      }
+      return
+    }
     if (list.length > 0 && (!remoteServerId.value || !list.some((s) => s.id === remoteServerId.value))) {
       remoteServerId.value = list[0].id
     }
@@ -1269,7 +1280,7 @@ onMounted(async () => {
     <template v-else-if="subTab === 'remote'">
       <div class="sub-toolbar">
         <div class="filter-group">
-          <select v-model="remoteServerId" style="min-width: 220px">
+          <select v-if="!lockedServerId" v-model="remoteServerId" style="min-width: 220px">
             <option v-if="servers.length === 0" :value="null">暂无服务器</option>
             <option v-for="s in servers" :key="s.id" :value="s.id">{{ s.name }} ({{ s.username }}@{{ s.host }})</option>
           </select>
@@ -1296,7 +1307,7 @@ onMounted(async () => {
           <div>
             <h3>服务器已有密钥对（{{ remoteKeyPairs?.sshDir || '~/.ssh' }}）</h3>
             <div class="item-sub">
-              扫描服务器自身已存在的 SSH 私钥/公钥文件（常用于服务器拉取 Git/Gitea 或免密连接其他主机）。
+              扫描服务器自身已存在的 SSH 私钥/公钥文件（常用于服务器拉取 Git 仓库或免密连接其他主机）。
               <span v-if="remoteKeyPairs?.sshDirMode" class="mono">
                 · .ssh={{ remoteKeyPairs.sshDirMode }}({{ remoteKeyPairs.sshDirOwner }})
               </span>
@@ -1587,7 +1598,7 @@ onMounted(async () => {
         <div class="section-head">
           <h3>远端 sshd 安全巡检与受控加固</h3>
           <div class="filter-group">
-            <select v-model="secServerId" style="min-width: 210px">
+            <select v-if="!lockedServerId" v-model="secServerId" style="min-width: 210px">
               <option v-if="servers.length === 0" :value="null">暂无服务器</option>
               <option v-for="s in servers" :key="s.id" :value="s.id">{{ s.name }} ({{ s.username }}@{{ s.host }})</option>
             </select>
@@ -2352,7 +2363,7 @@ onMounted(async () => {
             <span>同时删除对应的公钥文件 ({{ deleteRemoteModal.item.name }}.pub)</span>
           </label>
           <div class="test-box test-fail">
-            <strong>提醒：</strong>若服务器上的 Git/Gitea、CI/CD 或定时脚本正使用该私钥对外免密连接，删除后将导致连接失败，且操作不可撤销。
+            <strong>提醒：</strong>若服务器上的 Git 仓库、CI/CD 或定时脚本正使用该私钥对外免密连接，删除后将导致连接失败，且操作不可撤销。
           </div>
           <div v-if="deleteRemoteModal.error" class="err-line">{{ deleteRemoteModal.error }}</div>
         </div>

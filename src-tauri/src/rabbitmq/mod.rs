@@ -26,6 +26,7 @@ use crate::terminal::shell_quote_posix;
 
 const TIMEOUT_FAST: u64 = 25;
 const TIMEOUT_ACTION: u64 = 60;
+const SAFE_PATH_PREFIX: &str = "export PATH=\"$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/rabbitmq/sbin:/opt/bitnami/rabbitmq/sbin\"; ";
 const DEFAULT_BACKUP_DIR: &str = "/www/backup/rabbitmq";
 
 // ───────────────────────── 校验与编码工具 ─────────────────────────
@@ -250,6 +251,32 @@ fn parse_mapped_port(raw: &str) -> u16 {
         .unwrap_or(0)
 }
 
+pub fn parse_listener_ports(raw: &str) -> (u16, u16) {
+    // 解析 `rabbitmq-diagnostics -q listeners` 输出中的 amqp 与 http/management 端口
+    let mut amqp = 0u16;
+    let mut mgmt = 0u16;
+    for line in raw.lines() {
+        let lower = line.to_ascii_lowercase();
+        let port = lower
+            .split("port:")
+            .nth(1)
+            .and_then(|rest| rest.trim().split([',', ' ', '\t']).next())
+            .and_then(|n| n.trim().parse::<u16>().ok())
+            .unwrap_or(0);
+        if port == 0 {
+            continue;
+        }
+        if lower.contains("http") || lower.contains("management") {
+            if mgmt == 0 {
+                mgmt = port;
+            }
+        } else if lower.contains("amqp") && amqp == 0 {
+            amqp = port;
+        }
+    }
+    (amqp, mgmt)
+}
+
 // ───────────────────────── 通道一：SSH 自动探测 ─────────────────────────
 
 pub async fn detect(state: &AppState, server_id: i64) -> Result<RmqDetectionResult, String> {
@@ -263,35 +290,56 @@ pub async fn detect(state: &AppState, server_id: i64) -> Result<RmqDetectionResu
     }
     let hint_q = shell_quote_posix(hint);
 
-    let script_tpl = r#"HINT=__HINT_Q__
+    let script_tpl = r#"__PATH_PREFIX__
+HINT=__HINT_Q__
 echo "__DOCKER__"
 if command -v docker >/dev/null 2>&1; then
   CID=""
   if [ -n "$HINT" ]; then
-    CID=$(docker ps -a --filter "name=^/$HINT$" --format '{{.ID}}' 2>/dev/null | head -n 1)
+    CID=$(docker ps --filter "name=^/${HINT}$" --format '{{.ID}}' 2>/dev/null | head -n 1)
+    if [ -z "$CID" ]; then
+      CID=$(docker ps --format '{{.ID}}\t{{.Names}}' 2>/dev/null | awk -F'\t' -v h="$HINT" 'tolower($2) == tolower(h) { print $1; exit }')
+    fi
+    if [ -z "$CID" ]; then
+      CID=$(docker ps --format '{{.ID}}\t{{.Names}}' 2>/dev/null | awk -F'\t' -v h="$HINT" 'index(tolower($2), tolower(h)) > 0 { print $1; exit }')
+    fi
+    if [ -z "$CID" ]; then
+      CID=$(docker ps -a --filter "name=^/${HINT}$" --format '{{.ID}}' 2>/dev/null | head -n 1)
+    fi
+    if [ -z "$CID" ]; then
+      CID=$(docker ps -a --format '{{.ID}}\t{{.Names}}' 2>/dev/null | awk -F'\t' -v h="$HINT" 'tolower($2) == tolower(h) { print $1; exit }')
+    fi
+    if [ -z "$CID" ]; then
+      CID=$(docker ps -a --format '{{.ID}}\t{{.Names}}' 2>/dev/null | awk -F'\t' -v h="$HINT" 'index(tolower($2), tolower(h)) > 0 { print $1; exit }')
+    fi
+  fi
+  if [ -z "$CID" ]; then
+    CID=$(docker ps --format '{{.ID}}\t{{.Names}}\t{{.Image}}' 2>/dev/null | awk -F'\t' 'tolower($2) ~ /rabbitmq/ || tolower($3) ~ /rabbitmq/ { if (tolower($2) !~ /exporter|prometheus/ && tolower($3) !~ /exporter|prometheus/) { print $1; exit } }')
   fi
   if [ -z "$CID" ]; then
     CID=$(docker ps -a --format '{{.ID}}\t{{.Names}}\t{{.Image}}' 2>/dev/null | awk -F'\t' 'tolower($2) ~ /rabbitmq/ || tolower($3) ~ /rabbitmq/ { if (tolower($2) !~ /exporter|prometheus/ && tolower($3) !~ /exporter|prometheus/) { print $1; exit } }')
   fi
   if [ -n "$CID" ]; then
     echo "FOUND=1"
-    docker inspect -f 'ID={{.Id}}{{"\n"}}NAME={{.Name}}{{"\n"}}IMAGE={{.Config.Image}}{{"\n"}}RUNNING={{.State.Running}}{{"\n"}}STATUS={{.State.Status}}{{"\n"}}COMPOSE_PROJECT={{index .Config.Labels "com.docker.compose.project"}}{{"\n"}}COMPOSE_WORKDIR={{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$CID" 2>/dev/null
-    docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CID" 2>/dev/null | awk -F'=' '$1=="RABBITMQ_DEFAULT_USER" { print "DEF_USER=" $2 }'
+    docker inspect -f 'ID={{.Id}}{{"\n"}}NAME={{.Name}}{{"\n"}}IMAGE={{.Config.Image}}{{"\n"}}RUNNING={{.State.Running}}{{"\n"}}STATUS={{.State.Status}}{{"\n"}}NET_MODE={{.HostConfig.NetworkMode}}{{"\n"}}COMPOSE_PROJECT={{index .Config.Labels "com.docker.compose.project"}}{{"\n"}}COMPOSE_WORKDIR={{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$CID" 2>/dev/null
+    docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CID" 2>/dev/null | awk -F'=' '$1=="RABBITMQ_DEFAULT_USER" { print "DEF_USER=" $2 } $1=="RABBITMQ_MANAGEMENT_PORT" { print "ENV_MGMT_PORT=" $2 } $1=="RABBITMQ_NODE_PORT" { print "ENV_AMQP_PORT=" $2 }'
     docker inspect -f '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{"\n"}}{{end}}' "$CID" 2>/dev/null | awk '{print "MOUNT=" $0}'
     docker port "$CID" 15672/tcp 2>/dev/null | head -n 1 | awk '{print "PORT_MGMT=" $0}'
     docker port "$CID" 5672/tcp 2>/dev/null | head -n 1 | awk '{print "PORT_AMQP=" $0}'
+    docker port "$CID" 2>/dev/null | awk '{print "PORT_MAP=" $0}'
     HOST_DATA=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/rabbitmq"}}{{.Source}}{{end}}{{end}}' "$CID" 2>/dev/null | head -n 1)
     echo "HOST_DATA=$HOST_DATA"
     if [ -n "$HOST_DATA" ] && [ -d "$HOST_DATA" ]; then
       du -sh "$HOST_DATA" 2>/dev/null | awk '{print "DATA_DU=" $1}'
     fi
     if [ "$(docker inspect -f '{{.State.Running}}' "$CID" 2>/dev/null)" = "true" ]; then
-      VER=$(docker exec "$CID" rabbitmqctl version 2>/dev/null | tail -n 1)
+      VER=$(docker exec "$CID" sh -c 'PATH="$PATH:/opt/rabbitmq/sbin:/opt/bitnami/rabbitmq/sbin" rabbitmqctl version 2>/dev/null | tail -n 1')
       echo "VERSION=$VER"
-      PLUG=$(docker exec "$CID" rabbitmq-plugins list -e -m 2>/dev/null | grep -x 'rabbitmq_management' || true)
+      PLUG=$(docker exec "$CID" sh -c 'PATH="$PATH:/opt/rabbitmq/sbin:/opt/bitnami/rabbitmq/sbin" rabbitmq-plugins list -e -m 2>/dev/null | grep -x rabbitmq_management || true')
       if [ -n "$PLUG" ]; then echo "MGMT_ENABLED=1"; else echo "MGMT_ENABLED=0"; fi
-      NODE=$(docker exec "$CID" rabbitmqctl eval 'node().' 2>/dev/null | tail -n 1 | tr -d "'")
+      NODE=$(docker exec "$CID" sh -c 'PATH="$PATH:/opt/rabbitmq/sbin:/opt/bitnami/rabbitmq/sbin" rabbitmqctl eval "node()." 2>/dev/null | tail -n 1 | tr -d "'\''"')
       echo "NODE_NAME=$NODE"
+      docker exec "$CID" sh -c 'PATH="$PATH:/opt/rabbitmq/sbin:/opt/bitnami/rabbitmq/sbin" rabbitmq-diagnostics -q listeners 2>/dev/null' | awk '{print "LISTENER=" $0}'
     fi
     exit 0
   fi
@@ -330,13 +378,55 @@ if [ -n "$UNIT" ]; then
     NODE=$(rabbitmqctl eval 'node().' 2>/dev/null | tail -n 1 | tr -d "'")
     echo "NODE_NAME=$NODE"
   fi
+  if command -v rabbitmq-diagnostics >/dev/null 2>&1; then
+    rabbitmq-diagnostics -q listeners 2>/dev/null | awk '{print "LISTENER=" $0}'
+  fi
+  exit 0
+fi
+
+echo "__PROCESS__"
+HAS_PROC=0
+PROC_PID=""
+if command -v pgrep >/dev/null 2>&1; then
+  PROC_PID=$(pgrep -f 'beam\.smp' 2>/dev/null | while read -r p; do tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -iq 'rabbit' && echo "$p" && break; done)
+fi
+if [ -n "$PROC_PID" ] || command -v rabbitmqctl >/dev/null 2>&1 || [ -x /etc/init.d/rabbitmq-server ]; then
+  HAS_PROC=1
+fi
+if [ "$HAS_PROC" = "1" ]; then
+  echo "FOUND=1"
+  if [ -n "$PROC_PID" ]; then
+    echo "RUNNING=1"
+  elif command -v service >/dev/null 2>&1 && service rabbitmq-server status >/dev/null 2>&1; then
+    echo "RUNNING=1"
+  else
+    echo "RUNNING=0"
+  fi
+  if [ -d /var/lib/rabbitmq ]; then
+    echo "HOST_DATA=/var/lib/rabbitmq"
+    du -sh /var/lib/rabbitmq 2>/dev/null | awk '{print "DATA_DU=" $1}'
+  fi
+  if command -v rabbitmqctl >/dev/null 2>&1; then
+    VER=$(rabbitmqctl version 2>/dev/null | tail -n 1)
+    echo "VERSION=$VER"
+    PLUG=$(rabbitmq-plugins list -e -m 2>/dev/null | grep -x 'rabbitmq_management' || true)
+    if [ -n "$PLUG" ]; then echo "MGMT_ENABLED=1"; else echo "MGMT_ENABLED=0"; fi
+    NODE=$(rabbitmqctl eval 'node().' 2>/dev/null | tail -n 1 | tr -d "'")
+    echo "NODE_NAME=$NODE"
+  fi
+  if command -v rabbitmq-diagnostics >/dev/null 2>&1; then
+    rabbitmq-diagnostics -q listeners 2>/dev/null | awk '{print "LISTENER=" $0}'
+  fi
 fi
 "#;
-    let script = script_tpl.replace("__HINT_Q__", &hint_q);
+    let script = script_tpl
+        .replace("__PATH_PREFIX__", SAFE_PATH_PREFIX)
+        .replace("__HINT_Q__", &hint_q);
 
     let res = run_ssh_ops_with_timeout(state, server_id, &script, "rabbitmq", false, TIMEOUT_FAST).await?;
     let (_, after_docker) = split_section(&res.stdout, "__DOCKER__");
     let (docker_part, after_systemd) = split_section(after_docker, "__SYSTEMD__");
+    let (systemd_part, process_part) = split_section(after_systemd, "__PROCESS__");
 
     if docker_part.contains("FOUND=1") {
         let mut out = RmqDetectionResult {
@@ -347,6 +437,12 @@ fi
             ..Default::default()
         };
         let mut mounts: Vec<(String, String)> = Vec::new();
+        let mut port_maps: Vec<String> = Vec::new();
+        let mut listeners_raw = String::new();
+        let mut env_mgmt_port: u16 = 0;
+        let mut env_amqp_port: u16 = 0;
+        let mut explicit_mgmt_port: u16 = 0;
+        let mut explicit_amqp_port: u16 = 0;
         for (k, v) in split_kv_lines(docker_part) {
             match k.as_str() {
                 "ID" => out.container_id = v.chars().take(12).collect(),
@@ -357,6 +453,8 @@ fi
                 "COMPOSE_PROJECT" => out.compose_project = v,
                 "COMPOSE_WORKDIR" => out.compose_workdir = v,
                 "DEF_USER" => out.suggested_username = v,
+                "ENV_MGMT_PORT" => env_mgmt_port = v.parse::<u16>().unwrap_or(0),
+                "ENV_AMQP_PORT" => env_amqp_port = v.parse::<u16>().unwrap_or(0),
                 "HOST_DATA" => out.host_data_dir = v,
                 "DATA_DU" => out.data_disk_usage = v,
                 "VERSION" => out.version = v,
@@ -365,14 +463,19 @@ fi
                 "PORT_MGMT" => {
                     let p = parse_mapped_port(&v);
                     if p > 0 {
-                        out.mgmt_port = p;
+                        explicit_mgmt_port = p;
                     }
                 }
                 "PORT_AMQP" => {
                     let p = parse_mapped_port(&v);
                     if p > 0 {
-                        out.amqp_port = p;
+                        explicit_amqp_port = p;
                     }
+                }
+                "PORT_MAP" => port_maps.push(v),
+                "LISTENER" => {
+                    listeners_raw.push_str(&v);
+                    listeners_raw.push('\n');
                 }
                 "MOUNT" => {
                     if let Some((src, dst)) = v.split_once(" -> ") {
@@ -381,6 +484,43 @@ fi
                 }
                 _ => {}
             }
+        }
+        let (l_amqp, l_mgmt) = parse_listener_ports(&listeners_raw);
+        if explicit_mgmt_port > 0 {
+            out.mgmt_port = explicit_mgmt_port;
+        } else {
+            let from_map = port_maps.iter().find_map(|line| {
+                let (container_side, host_side) = line.split_once("->")?;
+                let cport = container_side
+                    .split('/')
+                    .next()
+                    .and_then(|s| s.trim().parse::<u16>().ok())
+                    .unwrap_or(0);
+                if (l_mgmt > 0 && cport == l_mgmt)
+                    || (env_mgmt_port > 0 && cport == env_mgmt_port)
+                    || cport == 15672
+                {
+                    let hp = parse_mapped_port(host_side);
+                    if hp > 0 {
+                        return Some(hp);
+                    }
+                }
+                None
+            });
+            if let Some(p) = from_map {
+                out.mgmt_port = p;
+            } else if l_mgmt > 0 {
+                out.mgmt_port = l_mgmt;
+            } else if env_mgmt_port > 0 {
+                out.mgmt_port = env_mgmt_port;
+            }
+        }
+        if explicit_amqp_port > 0 {
+            out.amqp_port = explicit_amqp_port;
+        } else if l_amqp > 0 {
+            out.amqp_port = l_amqp;
+        } else if env_amqp_port > 0 {
+            out.amqp_port = env_amqp_port;
         }
         if out.host_data_dir.is_empty() {
             if !out.compose_workdir.is_empty() {
@@ -403,7 +543,7 @@ fi
         return Ok(out);
     }
 
-    if after_systemd.contains("FOUND=1") {
+    if systemd_part.contains("FOUND=1") {
         let mut out = RmqDetectionResult {
             detected: true,
             deploy_mode: "systemd".to_string(),
@@ -414,7 +554,8 @@ fi
         };
         let mut active = String::new();
         let mut sub = String::new();
-        for (k, v) in split_kv_lines(after_systemd) {
+        let mut listeners_raw = String::new();
+        for (k, v) in split_kv_lines(systemd_part) {
             match k.as_str() {
                 "UNIT" => out.service_unit = v,
                 "ActiveState" => active = v,
@@ -424,8 +565,19 @@ fi
                 "VERSION" => out.version = v,
                 "NODE_NAME" => out.node_name = v,
                 "MGMT_ENABLED" => out.management_enabled = v == "1",
+                "LISTENER" => {
+                    listeners_raw.push_str(&v);
+                    listeners_raw.push('\n');
+                }
                 _ => {}
             }
+        }
+        let (l_amqp, l_mgmt) = parse_listener_ports(&listeners_raw);
+        if l_amqp > 0 {
+            out.amqp_port = l_amqp;
+        }
+        if l_mgmt > 0 {
+            out.mgmt_port = l_mgmt;
         }
         out.running = active == "active";
         out.status_text = if sub.is_empty() {
@@ -437,10 +589,52 @@ fi
         return Ok(out);
     }
 
+    if process_part.contains("FOUND=1") {
+        let mut out = RmqDetectionResult {
+            detected: true,
+            deploy_mode: "process".to_string(),
+            amqp_port: 5672,
+            mgmt_port: 15672,
+            suggested_username: "guest".to_string(),
+            service_unit: "rabbitmq-server".to_string(),
+            ..Default::default()
+        };
+        let mut listeners_raw = String::new();
+        for (k, v) in split_kv_lines(process_part) {
+            match k.as_str() {
+                "RUNNING" => out.running = v == "1",
+                "HOST_DATA" => out.host_data_dir = v,
+                "DATA_DU" => out.data_disk_usage = v,
+                "VERSION" => out.version = v,
+                "NODE_NAME" => out.node_name = v,
+                "MGMT_ENABLED" => out.management_enabled = v == "1",
+                "LISTENER" => {
+                    listeners_raw.push_str(&v);
+                    listeners_raw.push('\n');
+                }
+                _ => {}
+            }
+        }
+        let (l_amqp, l_mgmt) = parse_listener_ports(&listeners_raw);
+        if l_amqp > 0 {
+            out.amqp_port = l_amqp;
+        }
+        if l_mgmt > 0 {
+            out.mgmt_port = l_mgmt;
+        }
+        out.status_text = if out.running {
+            "active (process)".to_string()
+        } else {
+            "stopped (process)".to_string()
+        };
+        out.suggested_url = format!("http://127.0.0.1:{}", out.mgmt_port);
+        return Ok(out);
+    }
+
     Ok(RmqDetectionResult {
         detected: false,
         deploy_mode: "none".to_string(),
-        notes: "未在当前服务器检测到 RabbitMQ 容器或 systemd 服务；如容器名特殊，可在配置中填写部署提示。".to_string(),
+        notes: "未在当前服务器检测到 RabbitMQ 容器、Systemd 服务或本机进程；如容器名特殊，可在配置中填写部署提示。".to_string(),
         ..Default::default()
     })
 }
@@ -469,14 +663,18 @@ async fn run_rmq_cli(
     let cmd = match det.deploy_mode.as_str() {
         "docker" => {
             validate_identifier(&det.container_name, "容器")?;
+            let inner = format!(
+                "PATH=\"$PATH:/opt/rabbitmq/sbin:/opt/bitnami/rabbitmq/sbin\" {} {}",
+                tool, args
+            );
             format!(
-                "docker exec {} {} {}",
+                "{}docker exec {} sh -c {}",
+                SAFE_PATH_PREFIX,
                 shell_quote_posix(&det.container_name),
-                tool,
-                args
+                shell_quote_posix(&inner)
             )
         }
-        "systemd" => format!("{} {}", tool, args),
+        "systemd" | "process" => format!("{}{} {}", SAFE_PATH_PREFIX, tool, args),
         _ => return Err("不支持的 RabbitMQ 部署模式".to_string()),
     };
     let res = run_ssh_ops_with_timeout(state, server_id, &cmd, "rabbitmq", false, timeout_sec).await?;
@@ -505,12 +703,16 @@ pub async fn service_action(
     let cmd = match det.deploy_mode.as_str() {
         "docker" => {
             validate_identifier(&det.container_name, "容器")?;
-            format!("docker {} {}", action, shell_quote_posix(&det.container_name))
+            format!("{}docker {} {}", SAFE_PATH_PREFIX, action, shell_quote_posix(&det.container_name))
         }
         "systemd" => {
             validate_identifier(&det.service_unit, "服务")?;
-            format!("systemctl {} {}", action, shell_quote_posix(&det.service_unit))
+            format!("{}systemctl {} {}", SAFE_PATH_PREFIX, action, shell_quote_posix(&det.service_unit))
         }
+        "process" => format!(
+            "{}(command -v service >/dev/null 2>&1 && service rabbitmq-server {} || /etc/init.d/rabbitmq-server {})",
+            SAFE_PATH_PREFIX, action, action
+        ),
         _ => return Err("不支持的部署模式".to_string()),
     };
     let res = run_ssh_ops_with_timeout(state, server_id, &cmd, "rabbitmq", true, TIMEOUT_ACTION).await?;
@@ -530,7 +732,8 @@ pub async fn get_logs(
         "docker" => {
             validate_identifier(&det.container_name, "容器")?;
             format!(
-                "docker logs --tail {} --timestamps {} 2>&1",
+                "{}docker logs --tail {} --timestamps {} 2>&1",
+                SAFE_PATH_PREFIX,
                 clamped,
                 shell_quote_posix(&det.container_name)
             )
@@ -538,11 +741,16 @@ pub async fn get_logs(
         "systemd" => {
             validate_identifier(&det.service_unit, "服务")?;
             format!(
-                "journalctl -u {} -n {} --no-pager 2>&1",
+                "{}journalctl -u {} -n {} --no-pager 2>&1",
+                SAFE_PATH_PREFIX,
                 shell_quote_posix(&det.service_unit),
                 clamped
             )
         }
+        "process" => format!(
+            "{}tail -n {} /var/log/rabbitmq/*.log 2>&1",
+            SAFE_PATH_PREFIX, clamped
+        ),
         _ => return Err("不支持的部署模式".to_string()),
     };
     let res = run_ssh_ops_with_timeout(state, server_id, &cmd, "rabbitmq", false, TIMEOUT_FAST).await?;
@@ -616,7 +824,11 @@ pub fn parse_cli_users(raw: &str) -> Vec<RmqUserItem> {
     let mut out = Vec::new();
     for line in raw.lines() {
         let t = line.trim();
-        if t.is_empty() || t.starts_with("Listing users") || t.starts_with("user\t") {
+        if t.is_empty()
+            || t.starts_with("Listing users")
+            || t.starts_with("user\t")
+            || t == "...done."
+        {
             continue;
         }
         let parts: Vec<&str> = t.split('\t').collect();
@@ -650,16 +862,40 @@ pub fn parse_cli_users(raw: &str) -> Vec<RmqUserItem> {
 
 pub async fn cli_list_users(state: &AppState, server_id: i64) -> Result<Vec<RmqUserItem>, String> {
     let det = require_detected(state, server_id).await?;
-    let res = run_rmq_cli(
+    let mut res = run_rmq_cli(
         state,
         server_id,
         &det,
         "rabbitmqctl",
-        "list_users --formatter=tsv 2>/dev/null || rabbitmqctl list_users 2>&1",
+        "list_users --formatter=tsv 2>&1",
         TIMEOUT_FAST,
         None,
     )
     .await?;
+    if res.exit_code != 0 {
+        res = run_rmq_cli(
+            state,
+            server_id,
+            &det,
+            "rabbitmqctl",
+            "list_users -q 2>&1",
+            TIMEOUT_FAST,
+            None,
+        )
+        .await?;
+    }
+    if res.exit_code != 0 {
+        res = run_rmq_cli(
+            state,
+            server_id,
+            &det,
+            "rabbitmqctl",
+            "list_users 2>&1",
+            TIMEOUT_FAST,
+            None,
+        )
+        .await?;
+    }
     ensure_ssh_ok(&res, "读取 RabbitMQ CLI 用户列表")?;
     Ok(parse_cli_users(&res.stdout))
 }
@@ -668,7 +904,12 @@ pub fn parse_cli_queues(raw: &str) -> Vec<RmqQueueItem> {
     let mut out = Vec::new();
     for line in raw.lines() {
         let t = line.trim();
-        if t.is_empty() || t.starts_with("Timeout:") || t.starts_with("Listing queues") || t.starts_with("name\t") {
+        if t.is_empty()
+            || t.starts_with("Timeout:")
+            || t.starts_with("Listing queues")
+            || t.starts_with("name\t")
+            || t == "...done."
+        {
             continue;
         }
         let cols: Vec<&str> = t.split('\t').collect();
@@ -680,10 +921,28 @@ pub fn parse_cli_queues(raw: &str) -> Vec<RmqQueueItem> {
             continue;
         }
         let messages = cols[1].trim().parse::<u64>().unwrap_or(0);
-        let ready = cols.get(2).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(messages);
-        let unacked = cols.get(3).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
-        let consumers = cols.get(4).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
-        let state = cols.get(5).map(|s| s.trim().to_string()).unwrap_or_else(|| "running".to_string());
+        let (ready, unacked, consumers, state) = if cols.len() >= 6 {
+            (
+                cols[2].trim().parse::<u64>().unwrap_or(messages),
+                cols[3].trim().parse::<u64>().unwrap_or(0),
+                cols[4].trim().parse::<u64>().unwrap_or(0),
+                cols[5].trim().to_string(),
+            )
+        } else if cols.len() == 3 {
+            (
+                messages,
+                0,
+                cols[2].trim().parse::<u64>().unwrap_or(0),
+                "running".to_string(),
+            )
+        } else {
+            (
+                cols.get(2).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(messages),
+                cols.get(3).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0),
+                cols.get(4).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0),
+                cols.get(5).map(|s| s.trim().to_string()).unwrap_or_else(|| "running".to_string()),
+            )
+        };
         out.push(RmqQueueItem {
             name: name.to_string(),
             vhost: "/".to_string(),
@@ -712,12 +971,47 @@ pub async fn cli_list_queues(
     let det = require_detected(state, server_id).await?;
     let vh = if vhost.trim().is_empty() { "/" } else { vhost.trim() };
     validate_cli_identifier(vh, "VHost")?;
-    let args = format!(
-        "list_queues -p {} name messages messages_ready messages_unacknowledged consumers state --formatter=tsv 2>/dev/null || rabbitmqctl list_queues -p {} name messages consumers 2>&1",
-        shell_quote_posix(vh),
-        shell_quote_posix(vh)
-    );
-    let res = run_rmq_cli(state, server_id, &det, "rabbitmqctl", &args, TIMEOUT_FAST, None).await?;
+    let vh_q = shell_quote_posix(vh);
+    let mut res = run_rmq_cli(
+        state,
+        server_id,
+        &det,
+        "rabbitmqctl",
+        &format!(
+            "list_queues --formatter=tsv -p {} name messages messages_ready messages_unacknowledged consumers state 2>&1",
+            vh_q
+        ),
+        TIMEOUT_FAST,
+        None,
+    )
+    .await?;
+    if res.exit_code != 0 {
+        res = run_rmq_cli(
+            state,
+            server_id,
+            &det,
+            "rabbitmqctl",
+            &format!(
+                "list_queues -q -p {} name messages messages_ready messages_unacknowledged consumers state 2>&1",
+                vh_q
+            ),
+            TIMEOUT_FAST,
+            None,
+        )
+        .await?;
+    }
+    if res.exit_code != 0 {
+        res = run_rmq_cli(
+            state,
+            server_id,
+            &det,
+            "rabbitmqctl",
+            &format!("list_queues -q -p {} name messages consumers 2>&1", vh_q),
+            TIMEOUT_FAST,
+            None,
+        )
+        .await?;
+    }
     ensure_ssh_ok(&res, "读取 RabbitMQ CLI 队列列表")?;
     let mut items = parse_cli_queues(&res.stdout);
     for q in &mut items {
@@ -877,20 +1171,22 @@ pub async fn create_backup(
             validate_identifier(&det.container_name, "容器")?;
             let cname = shell_quote_posix(&det.container_name);
             format!(
-                r#"set -e
+                r#"{prefix}set -e
 mkdir -p {dir_q}
-docker exec {cname} rabbitmqctl export_definitions - > {target_q}
+docker exec {cname} sh -c 'PATH="$PATH:/opt/rabbitmq/sbin:/opt/bitnami/rabbitmq/sbin" rabbitmqctl export_definitions -' > {target_q}
 stat -c '%s\t%y' {target_q}"#,
+                prefix = SAFE_PATH_PREFIX,
                 dir_q = dir_q,
                 cname = cname,
                 target_q = target_q
             )
         }
-        "systemd" => format!(
-            r#"set -e
+        "systemd" | "process" => format!(
+            r#"{prefix}set -e
 mkdir -p {dir_q}
 rabbitmqctl export_definitions - > {target_q}
 stat -c '%s\t%y' {target_q}"#,
+            prefix = SAFE_PATH_PREFIX,
             dir_q = dir_q,
             target_q = target_q
         ),
@@ -2088,7 +2384,7 @@ mod tests {
         assert_eq!(users[0].tags, vec!["administrator"]);
         assert_eq!(users[1].tags, vec!["monitoring", "policymaker"]);
 
-        let raw_queues = "Timeout: 60.0 seconds ...\nListing queues for vhost / ...\nname\tmessages\tmessages_ready\tmessages_unacknowledged\tconsumers\tstate\norders.created\t12\t10\t2\t3\trunning\n";
+        let raw_queues = "Timeout: 60.0 seconds ...\nListing queues for vhost / ...\nname\tmessages\tmessages_ready\tmessages_unacknowledged\tconsumers\tstate\norders.created\t12\t10\t2\t3\trunning\n...done.\n";
         let queues = parse_cli_queues(raw_queues);
         assert_eq!(queues.len(), 1);
         assert_eq!(queues[0].name, "orders.created");
@@ -2096,6 +2392,22 @@ mod tests {
         assert_eq!(queues[0].messages_ready, 10);
         assert_eq!(queues[0].messages_unacknowledged, 2);
         assert_eq!(queues[0].consumers, 3);
+
+        // 兼容老版本 3 列回退格式 (name, messages, consumers)
+        let raw_legacy_3col = "Listing queues for vhost / ...\nlegacy.q\t7\t2\n...done.\n";
+        let q3 = parse_cli_queues(raw_legacy_3col);
+        assert_eq!(q3.len(), 1);
+        assert_eq!(q3[0].name, "legacy.q");
+        assert_eq!(q3[0].messages, 7);
+        assert_eq!(q3[0].messages_ready, 7);
+        assert_eq!(q3[0].messages_unacknowledged, 0);
+        assert_eq!(q3[0].consumers, 2);
+    }
+
+    #[test]
+    fn test_parse_listener_ports() {
+        let raw = "Interface: [::], port: 5672, protocol: amqp, purpose: AMQP 0-9-1 and AMQP 1.0\nInterface: [::], port: 15670, protocol: http, purpose: HTTP API\n";
+        assert_eq!(parse_listener_ports(raw), (5672, 15670));
     }
 
     #[test]
