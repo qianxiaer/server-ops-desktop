@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Bell,
   Box,
+  Copy,
   Database,
   FolderOpen,
   KeyRound,
@@ -41,6 +42,8 @@ import PortsView from './views/PortsView.vue'
 import AlertsView from './views/AlertsView.vue'
 import OpsView from './views/OpsView.vue'
 import UpdateCenter from './components/UpdateCenter.vue'
+import ContextMenu, { type ContextMenuItem } from './components/ContextMenu.vue'
+import { copyToClipboard } from './utils/clipboard'
 import { statusLabel } from './utils/format'
 
 type HomeTab = 'dashboard' | 'servers' | 'global_ssh_keys' | 'global_alerts'
@@ -196,6 +199,12 @@ async function pollOne(serverId: number) {
   runtimes.value = { ...runtimes.value, [serverId]: updated }
 }
 
+async function pollAllServers() {
+  if (!inTauri) return
+  const targets = servers.value.filter((s) => s.enabled)
+  await Promise.allSettled(targets.map((s) => pollOne(s.id)))
+}
+
 async function handleReorderServers(orderedIds: number[]) {
   const byId = new Map(servers.value.map((s) => [s.id, s]))
   const prevSnapshot = [...servers.value]
@@ -320,8 +329,11 @@ const menuModal = ref<{
   error: '',
 })
 
-function openMenuConfigModal() {
-  const srv = activeServer.value
+function openMenuConfigModal(targetServerId?: number) {
+  const srv =
+    typeof targetServerId === 'number'
+      ? servers.value.find((s) => s.id === targetServerId) ?? null
+      : activeServer.value
   if (!srv) return
   menuModal.value = {
     open: true,
@@ -332,6 +344,114 @@ function openMenuConfigModal() {
     saving: false,
     probeResult: null,
     error: '',
+  }
+}
+
+// ───────────────────── 全局与侧边栏右键菜单 ─────────────────────
+
+const appCtxMenu = ref<{
+  open: boolean
+  x: number
+  y: number
+  title: string
+  subtitle: string
+  items: ContextMenuItem[]
+}>({
+  open: false,
+  x: 0,
+  y: 0,
+  title: '',
+  subtitle: '',
+  items: [],
+})
+
+function handleGlobalContextMenu(ev: MouseEvent) {
+  if (ev.defaultPrevented) return
+  const target = ev.target as HTMLElement | null
+  if (target?.closest('input, textarea, [contenteditable="true"]')) {
+    return
+  }
+
+  const sel = window.getSelection()?.toString().trim()
+  if (sel) {
+    ev.preventDefault()
+    appCtxMenu.value = {
+      open: true,
+      x: ev.clientX,
+      y: ev.clientY,
+      title: '文本选区',
+      subtitle: sel.length > 36 ? `${sel.slice(0, 36)}...` : sel,
+      items: [
+        {
+          label: '复制选中文本',
+          icon: Copy,
+          shortcut: 'Ctrl+C',
+          action: () => {
+            void copyToClipboard(sel)
+          },
+        },
+        {
+          label: '清空选区',
+          icon: X,
+          action: () => {
+            window.getSelection()?.removeAllRanges()
+          },
+        },
+      ],
+    }
+    return
+  }
+
+  ev.preventDefault()
+  appCtxMenu.value.open = false
+}
+
+function openSidebarServerMenu(ev: MouseEvent) {
+  const srv = activeServer.value
+  if (!srv) return
+  const addr = `${srv.username}@${srv.host}:${srv.port}`
+  appCtxMenu.value = {
+    open: true,
+    x: ev.clientX,
+    y: ev.clientY,
+    title: srv.name,
+    subtitle: addr,
+    items: [
+      {
+        label: '立即采集 / 重连',
+        icon: RefreshCw,
+        action: () => void pollOne(srv.id),
+      },
+      {
+        label: '打开 SSH 终端',
+        icon: Terminal,
+        action: () => void openTerminal(srv.id),
+      },
+      {
+        label: '配置此服务器菜单',
+        icon: SlidersHorizontal,
+        action: () => openMenuConfigModal(srv.id),
+      },
+      { divider: true },
+      {
+        label: '复制连接地址',
+        icon: Copy,
+        action: () => {
+          void copyToClipboard(addr)
+        },
+      },
+      {
+        label: '前往服务器配置',
+        icon: Server,
+        action: () => enterHome('servers'),
+      },
+      { divider: true },
+      {
+        label: '返回监控总览',
+        icon: ArrowLeft,
+        action: () => enterHome('dashboard'),
+      },
+    ],
   }
 }
 
@@ -407,7 +527,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="app-shell">
+  <div class="app-shell" @contextmenu="handleGlobalContextMenu">
     <aside class="app-sidebar">
       <div class="brand">
         <div class="brand-logo">SO</div>
@@ -441,7 +561,7 @@ onUnmounted(() => {
           <ArrowLeft :size="14" /> 返回监控总览
         </button>
 
-        <div class="server-context-card">
+        <div class="server-context-card" @contextmenu.prevent.stop="openSidebarServerMenu($event)">
           <div class="ctx-top">
             <span class="ctx-name" :title="activeServer.name">{{ activeServer.name }}</span>
             <span class="badge" :class="statusLabel(activeRuntime?.status || 'idle').cls">
@@ -480,7 +600,7 @@ onUnmounted(() => {
           </button>
         </nav>
 
-        <button class="cfg-menu-btn" @click="openMenuConfigModal">
+        <button class="cfg-menu-btn" @click="openMenuConfigModal()">
           <SlidersHorizontal :size="13" />
           <span>配置此服务器菜单</span>
           <span class="menu-cnt tabular">{{ activeServerMenus.length }}/{{ ALL_SERVER_MENU_KEYS.length }}</span>
@@ -520,10 +640,12 @@ onUnmounted(() => {
           :servers="servers"
           :runtimes="runtimes"
           :events="events"
-          @enter-server="(id) => enterServer(id)"
+          @enter-server="(id, menu) => enterServer(id, menu ?? 'overview')"
           @navigate="(t) => enterHome(t)"
           @refresh-one="pollOne"
+          @refresh-all="pollAllServers"
           @open-terminal="openTerminal"
+          @open-menu-config="(id) => openMenuConfigModal(id)"
           @reorder="handleReorderServers"
           @update-tags="handleUpdateServerTags"
         />
@@ -734,6 +856,16 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
+
+    <ContextMenu
+      :open="appCtxMenu.open"
+      :x="appCtxMenu.x"
+      :y="appCtxMenu.y"
+      :title="appCtxMenu.title"
+      :subtitle="appCtxMenu.subtitle"
+      :items="appCtxMenu.items"
+      @close="appCtxMenu.open = false"
+    />
   </div>
 </template>
 

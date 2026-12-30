@@ -6,6 +6,7 @@ import {
   Archive,
   Box,
   Cable,
+  Copy,
   Download,
   Eye,
   FolderOpen,
@@ -45,6 +46,8 @@ import type {
   ServerConfig,
 } from '../api/tauri'
 import { api, isTauriEnv } from '../api/tauri'
+import ContextMenu, { type ContextMenuItem } from '../components/ContextMenu.vue'
+import { copyToClipboard } from '../utils/clipboard'
 import { formatBytes } from '../utils/format'
 
 const props = defineProps<{
@@ -1034,6 +1037,195 @@ async function submitPermission() {
     busy.value = false
   }
 }
+
+// ───────────────────── 右键菜单 ─────────────────────
+
+const ctxMenu = ref<{
+  open: boolean
+  x: number
+  y: number
+  title: string
+  subtitle: string
+  items: ContextMenuItem[]
+}>({
+  open: false,
+  x: 0,
+  y: 0,
+  title: '',
+  subtitle: '',
+  items: [],
+})
+
+async function copyField(val: string, label: string) {
+  if (!val) return
+  const ok = await copyToClipboard(val)
+  showNotice(ok ? `已复制${label}：${val}` : '复制失败')
+}
+
+function openQueueMenu(q: RmqQueueItem, ev: MouseEvent) {
+  const isApi = queueMode.value === 'api'
+  ctxMenu.value = {
+    open: true,
+    x: ev.clientX,
+    y: ev.clientY,
+    title: q.name,
+    subtitle: `vhost: ${q.vhost} · 消息 ${q.messages}`,
+    items: [
+      {
+        label: '预览消息 (Peek)',
+        icon: Eye,
+        disabled: !isApi,
+        action: () => void openPeek(q),
+      },
+      {
+        label: '发送测试消息',
+        icon: Send,
+        disabled: !isApi,
+        action: () => openPublishToQueue(q),
+      },
+      { divider: true },
+      {
+        label: '复制队列名',
+        icon: Copy,
+        action: () => void copyField(q.name, '队列名'),
+      },
+      { divider: true },
+      {
+        label: '清空队列',
+        icon: RefreshCw,
+        danger: true,
+        disabled: !isApi || q.messages === 0,
+        action: () => void runPurgeQueue(q),
+      },
+      {
+        label: '删除队列',
+        icon: Trash2,
+        danger: true,
+        disabled: !isApi,
+        action: () => {
+          deleteQueueModal.value = { open: true, item: q, confirmName: '' }
+        },
+      },
+    ],
+  }
+}
+
+function openExchangeMenu(ex: RmqExchangeItem, ev: MouseEvent) {
+  const items: ContextMenuItem[] = [
+    {
+      label: '发送测试消息',
+      icon: Send,
+      action: () => openPublishToExchange(ex),
+    },
+    {
+      label: '复制交换机名',
+      icon: Copy,
+      action: () => void copyField(ex.name || '(AMQP default)', '交换机名'),
+    },
+  ]
+  if (ex.name && !ex.name.startsWith('amq.')) {
+    items.push(
+      { divider: true },
+      {
+        label: '删除交换机',
+        icon: Trash2,
+        danger: true,
+        action: () => void removeExchange(ex),
+      }
+    )
+  }
+  ctxMenu.value = {
+    open: true,
+    x: ev.clientX,
+    y: ev.clientY,
+    title: ex.name || '(AMQP default)',
+    subtitle: `${ex.exchangeType} · vhost: ${ex.vhost}`,
+    items,
+  }
+}
+
+function openBindingMenu(b: RmqBindingItem, ev: MouseEvent) {
+  const items: ContextMenuItem[] = [
+    {
+      label: '复制 Routing Key',
+      icon: Copy,
+      disabled: !b.routingKey,
+      action: () => void copyField(b.routingKey, 'Routing Key'),
+    },
+  ]
+  if (b.source) {
+    items.push(
+      { divider: true },
+      {
+        label: '解除绑定',
+        icon: Link2,
+        danger: true,
+        action: () => void removeBinding(b),
+      }
+    )
+  }
+  ctxMenu.value = {
+    open: true,
+    x: ev.clientX,
+    y: ev.clientY,
+    title: `${b.source || '(AMQP default)'} → ${b.destination}`,
+    subtitle: `vhost: ${b.vhost}`,
+    items,
+  }
+}
+
+function openConnectionMenu(c: RmqConnectionItem, ev: MouseEvent) {
+  ctxMenu.value = {
+    open: true,
+    x: ev.clientX,
+    y: ev.clientY,
+    title: c.name,
+    subtitle: `${c.user} · ${c.vhost}`,
+    items: [
+      {
+        label: '复制连接名',
+        icon: Copy,
+        action: () => void copyField(c.name, '连接名'),
+      },
+      { divider: true },
+      {
+        label: '强制断开连接',
+        icon: Unplug,
+        danger: true,
+        action: () => void forceCloseConnection(c),
+      },
+    ],
+  }
+}
+
+function openBackupMenu(b: RmqBackupItem, ev: MouseEvent) {
+  ctxMenu.value = {
+    open: true,
+    x: ev.clientX,
+    y: ev.clientY,
+    title: b.filename,
+    subtitle: formatBytes(b.sizeBytes),
+    items: [
+      {
+        label: '下载到本地',
+        icon: Download,
+        action: () => void downloadBackup(b),
+      },
+      {
+        label: '复制远端路径',
+        icon: Copy,
+        action: () => void copyField(b.fullPath, '备份路径'),
+      },
+      { divider: true },
+      {
+        label: '删除备份',
+        icon: Trash2,
+        danger: true,
+        action: () => void removeBackup(b),
+      },
+    ],
+  }
+}
 </script>
 
 <template>
@@ -1265,7 +1457,7 @@ async function submitPermission() {
               </div>
               <div class="backup-list">
                 <div v-if="backups.length === 0" class="empty-cell">暂无备份文件（点击「立即备份」将导出全部队列/交换机/VHost/用户元数据）</div>
-                <div v-for="b in backups" :key="b.fullPath" class="cron-row">
+                <div v-for="b in backups" :key="b.fullPath" class="cron-row" @contextmenu.prevent.stop="openBackupMenu(b, $event)">
                   <div>
                     <div class="mono"><strong>{{ b.filename }}</strong></div>
                     <div class="muted-sm tabular">{{ formatBytes(b.sizeBytes) }} · {{ b.mtime }}</div>
@@ -1326,7 +1518,7 @@ async function submitPermission() {
             <tr v-if="filteredQueues.length === 0">
               <td colspan="6" class="empty-cell">{{ loading ? '加载队列中...' : '暂无匹配队列' }}</td>
             </tr>
-            <tr v-for="q in filteredQueues" :key="`${q.vhost}:${q.name}`">
+            <tr v-for="q in filteredQueues" :key="`${q.vhost}:${q.name}`" @contextmenu.prevent.stop="openQueueMenu(q, $event)">
               <td>
                 <div class="mono"><strong>{{ q.name }}</strong></div>
                 <div class="muted-sm mono">vhost: {{ q.vhost }}</div>
@@ -1402,7 +1594,7 @@ async function submitPermission() {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="ex in filteredExchanges" :key="`${ex.vhost}:${ex.name}`">
+              <tr v-for="ex in filteredExchanges" :key="`${ex.vhost}:${ex.name}`" @contextmenu.prevent.stop="openExchangeMenu(ex, $event)">
                 <td class="mono"><strong>{{ ex.name || '(AMQP default)' }}</strong></td>
                 <td class="mono">{{ ex.vhost }}</td>
                 <td><span class="badge badge-muted">{{ ex.exchangeType }}</span></td>
@@ -1445,7 +1637,7 @@ async function submitPermission() {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(b, idx) in bindings" :key="idx">
+              <tr v-for="(b, idx) in bindings" :key="idx" @contextmenu.prevent.stop="openBindingMenu(b, $event)">
                 <td class="mono">{{ b.source || '(AMQP default)' }}</td>
                 <td class="mono">{{ b.destination }} <span class="muted-sm">({{ b.destinationType }})</span></td>
                 <td class="mono">{{ b.routingKey || '-' }}</td>
@@ -1498,7 +1690,7 @@ async function submitPermission() {
               <tr v-if="connections.length === 0">
                 <td colspan="6" class="empty-cell">{{ loading ? '加载中...' : '当前无活跃客户端连接' }}</td>
               </tr>
-              <tr v-for="c in connections" :key="c.name">
+              <tr v-for="c in connections" :key="c.name" @contextmenu.prevent.stop="openConnectionMenu(c, $event)">
                 <td>
                   <div class="mono"><strong>{{ c.name }}</strong></div>
                   <div class="muted-sm">{{ c.clientProduct || c.clientAddr }}</div>
@@ -2029,6 +2221,16 @@ async function submitPermission() {
         </div>
       </div>
     </div>
+
+    <ContextMenu
+      :open="ctxMenu.open"
+      :x="ctxMenu.x"
+      :y="ctxMenu.y"
+      :title="ctxMenu.title"
+      :subtitle="ctxMenu.subtitle"
+      :items="ctxMenu.items"
+      @close="ctxMenu.open = false"
+    />
   </div>
 </template>
 

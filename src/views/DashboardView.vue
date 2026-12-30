@@ -1,23 +1,44 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch, type Component } from 'vue'
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
+  ArrowDownToLine,
   ArrowRight,
+  ArrowUp,
+  ArrowUpDown,
+  ArrowUpToLine,
+  Bell,
+  Box,
+  Compass,
+  Copy,
+  Database,
+  FolderOpen,
   GripVertical,
+  KeyRound,
+  Layers,
   LayoutGrid,
   List,
+  Network,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
+  ShieldAlert,
+  SlidersHorizontal,
   Tag,
   Terminal,
   WifiOff,
+  Wrench,
   X,
 } from 'lucide-vue-next'
 import type { AlertEvent, NodeRuntimeState, ServerConfig } from '../api/tauri'
 import { api } from '../api/tauri'
+import ContextMenu, { type ContextMenuItem } from '../components/ContextMenu.vue'
+import { resolveEnabledMenus, SERVER_MENU_ITEMS, type ServerMenuKey } from '../constants/serverMenus'
+import { copyToClipboard } from '../utils/clipboard'
 import { formatBytes, formatSpeed, formatUptime, statusLabel } from '../utils/format'
 
 const props = defineProps<{
@@ -27,10 +48,12 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (e: 'enter-server', serverId: number): void
+  (e: 'enter-server', serverId: number, menu?: ServerMenuKey): void
   (e: 'navigate', tab: 'servers'): void
   (e: 'refresh-one', serverId: number): void
+  (e: 'refresh-all'): void
   (e: 'open-terminal', serverId: number): void
+  (e: 'open-menu-config', serverId: number): void
   (e: 'reorder', orderedIds: number[]): void
   (e: 'update-tags', serverId: number, tags: string[]): void
 }>()
@@ -56,12 +79,17 @@ function setItemRef(id: number, el: unknown) {
   }
 }
 
+const ctxMenuMode = ref<'card' | 'blank'>('blank')
+
 function setViewMode(mode: 'cards' | 'list') {
   if (viewMode.value === mode) return
   const apply = () => {
     viewMode.value = mode
     if (typeof window !== 'undefined') {
       window.localStorage.setItem(VIEW_STORAGE_KEY, mode)
+    }
+    if (ctxMenu.value.open && ctxMenuMode.value === 'blank') {
+      ctxMenu.value.items = buildBlankMenuItems()
     }
   }
   const reduced =
@@ -459,6 +487,236 @@ async function resetFingerprint(id: number, ev: MouseEvent) {
   emit('refresh-one', id)
 }
 
+// ───────────────────── 右键菜单（卡片/列表行 & 空白区） ─────────────────────
+
+const MENU_ICONS: Record<ServerMenuKey, Component> = {
+  overview: Activity,
+  terminal: Terminal,
+  files: FolderOpen,
+  docker: Box,
+  database: Database,
+  rabbitmq: Layers,
+  ports: Network,
+  ops: Wrench,
+  ssh_keys: KeyRound,
+  alerts: Bell,
+}
+const MENU_LABELS: Record<ServerMenuKey, string> = Object.fromEntries(
+  SERVER_MENU_ITEMS.map((m) => [m.key, m.label])
+) as Record<ServerMenuKey, string>
+
+const noticeMsg = ref('')
+let noticeTimer: number | null = null
+function showNotice(msg: string) {
+  noticeMsg.value = msg
+  if (noticeTimer !== null) window.clearTimeout(noticeTimer)
+  noticeTimer = window.setTimeout(() => {
+    noticeMsg.value = ''
+  }, 3000)
+}
+
+onUnmounted(() => {
+  if (noticeTimer !== null) window.clearTimeout(noticeTimer)
+})
+
+const ctxMenu = ref<{
+  open: boolean
+  x: number
+  y: number
+  title: string
+  subtitle: string
+  items: ContextMenuItem[]
+}>({
+  open: false,
+  x: 0,
+  y: 0,
+  title: '',
+  subtitle: '',
+  items: [],
+})
+
+function moveServerToIndex(serverId: number, targetIdx: number) {
+  const fromIdx = orderedServers.value.findIndex((s) => s.id === serverId)
+  if (fromIdx === -1 || targetIdx < 0 || targetIdx >= orderedServers.value.length || fromIdx === targetIdx) {
+    return
+  }
+  moveItemInLocalList(fromIdx, targetIdx)
+  emit('reorder', orderedServers.value.map((s) => s.id))
+}
+
+function openServerCardMenu(srv: ServerConfig, ev: MouseEvent) {
+  if (dragState.value?.active) return
+  const idx = orderedServers.value.findIndex((s) => s.id === srv.id)
+  const lastIdx = orderedServers.value.length - 1
+  const addr = `${srv.username}@${srv.host}:${srv.port}`
+  const enabledMenus = resolveEnabledMenus(srv)
+
+  const moduleChildren: ContextMenuItem[] = enabledMenus.map((key) => ({
+    key: `jump-${key}`,
+    label: MENU_LABELS[key],
+    icon: MENU_ICONS[key],
+    action: () => emit('enter-server', srv.id, key),
+  }))
+
+  const orderChildren: ContextMenuItem[] = [
+    {
+      label: '移到顶部',
+      icon: ArrowUpToLine,
+      disabled: idx <= 0,
+      action: () => moveServerToIndex(srv.id, 0),
+    },
+    {
+      label: '上移一位',
+      icon: ArrowUp,
+      shortcut: 'Alt+↑',
+      disabled: idx <= 0,
+      action: () => moveServerToIndex(srv.id, idx - 1),
+    },
+    {
+      label: '下移一位',
+      icon: ArrowDown,
+      shortcut: 'Alt+↓',
+      disabled: idx < 0 || idx >= lastIdx,
+      action: () => moveServerToIndex(srv.id, idx + 1),
+    },
+    {
+      label: '移到底部',
+      icon: ArrowDownToLine,
+      disabled: idx < 0 || idx >= lastIdx,
+      action: () => moveServerToIndex(srv.id, lastIdx),
+    },
+  ]
+
+  const items: ContextMenuItem[] = [
+    {
+      label: '进入服务器管理',
+      icon: ArrowRight,
+      action: () => emit('enter-server', srv.id, 'overview'),
+    },
+    {
+      label: '立即采集 / 重连',
+      icon: RefreshCw,
+      action: () => emit('refresh-one', srv.id),
+    },
+    {
+      label: '直达模块',
+      icon: Compass,
+      badge: `${enabledMenus.length}`,
+      children: moduleChildren,
+    },
+    { divider: true },
+    {
+      label: '编辑标签',
+      icon: Tag,
+      action: () => openTagModal(srv),
+    },
+    {
+      label: '配置此服务器菜单',
+      icon: SlidersHorizontal,
+      action: () => emit('open-menu-config', srv.id),
+    },
+    {
+      label: '调整顺序',
+      icon: ArrowUpDown,
+      disabled: !canDrag.value,
+      description: !canDrag.value ? '清空筛选后可用' : undefined,
+      children: orderChildren,
+    },
+    { divider: true },
+    {
+      label: '复制连接地址',
+      icon: Copy,
+      action: async () => {
+        const ok = await copyToClipboard(addr)
+        showNotice(ok ? `已复制地址：${addr}` : '复制失败，请手动复制')
+      },
+    },
+  ]
+
+  if (srv.hostFingerprint) {
+    items.push({
+      label: '重置主机指纹',
+      icon: ShieldAlert,
+      danger: true,
+      action: async () => {
+        if (!confirm(`确定重置「${srv.name}」的 TOFU 主机指纹吗？`)) return
+        await api.resetServerFingerprint(srv.id)
+        emit('refresh-one', srv.id)
+        showNotice(`已重置「${srv.name}」的主机指纹`)
+      },
+    })
+  }
+
+  ctxMenuMode.value = 'card'
+  ctxMenu.value = {
+    open: true,
+    x: ev.clientX,
+    y: ev.clientY,
+    title: srv.name,
+    subtitle: addr,
+    items,
+  }
+}
+
+function buildBlankMenuItems(): ContextMenuItem[] {
+  return [
+    { section: '视图模式' },
+    {
+      label: '卡片视图',
+      icon: LayoutGrid,
+      checked: viewMode.value === 'cards',
+      keepOpen: true,
+      action: () => setViewMode('cards'),
+    },
+    {
+      label: '列表视图',
+      icon: List,
+      checked: viewMode.value === 'list',
+      keepOpen: true,
+      action: () => setViewMode('list'),
+    },
+    { divider: true },
+    {
+      label: '重置全部筛选',
+      icon: RotateCcw,
+      disabled: !isFiltering.value,
+      action: () => {
+        searchKey.value = ''
+        statusFilter.value = 'all'
+        selectedTags.value = []
+      },
+    },
+    {
+      label: '刷新全部节点',
+      icon: RefreshCw,
+      disabled: props.servers.length === 0,
+      action: () => {
+        emit('refresh-all')
+        showNotice('已触发全部在线节点采集刷新')
+      },
+    },
+    { divider: true },
+    {
+      label: '前往添加服务器',
+      icon: Plus,
+      action: () => emit('navigate', 'servers'),
+    },
+  ]
+}
+
+function openBlankMenu(ev: MouseEvent) {
+  if (dragState.value?.active) return
+  ctxMenuMode.value = 'blank'
+  ctxMenu.value = {
+    open: true,
+    x: ev.clientX,
+    y: ev.clientY,
+    title: '监控总览',
+    subtitle: `共 ${props.servers.length} 台服务器`,
+    items: buildBlankMenuItems(),
+  }
+}
+
 function barColor(pct: number): string {
   if (pct >= 85) return 'var(--danger)'
   if (pct >= 70) return 'var(--warn)'
@@ -467,8 +725,9 @@ function barColor(pct: number): string {
 </script>
 
 <template>
-  <div class="dash-page">
+  <div class="dash-page" @contextmenu.prevent="openBlankMenu($event)">
     <p class="visually-hidden" role="status">{{ liveAnnouncement }}</p>
+    <div v-if="noticeMsg" class="card dash-notice">{{ noticeMsg }}</div>
 
     <div class="kpi-grid">
       <div class="card kpi-item">
@@ -604,6 +863,7 @@ function barColor(pct: number): string {
             'is-drag-placeholder': dragState?.active && dragState.serverId === srv.id,
           }"
           @click="emit('enter-server', srv.id)"
+          @contextmenu.prevent.stop="openServerCardMenu(srv, $event)"
         >
           <div class="srv-card-head">
             <div class="srv-card-title-wrap">
@@ -787,6 +1047,7 @@ function barColor(pct: number): string {
               'is-drag-placeholder': dragState?.active && dragState.serverId === srv.id,
             }"
             @click="emit('enter-server', srv.id)"
+            @contextmenu.prevent.stop="openServerCardMenu(srv, $event)"
           >
             <button
               class="drag-handle"
@@ -996,10 +1257,27 @@ function barColor(pct: number): string {
         </div>
       </div>
     </div>
+
+    <ContextMenu
+      :open="ctxMenu.open"
+      :x="ctxMenu.x"
+      :y="ctxMenu.y"
+      :title="ctxMenu.title"
+      :subtitle="ctxMenu.subtitle"
+      :items="ctxMenu.items"
+      @close="ctxMenu.open = false"
+    />
   </div>
 </template>
 
 <style scoped>
+.dash-notice {
+  padding: 8px 12px;
+  border-color: rgba(63, 185, 80, 0.35);
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 12.5px;
+}
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -1012,6 +1290,7 @@ function barColor(pct: number): string {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-height: 100%;
 }
 .kpi-grid {
   display: grid;

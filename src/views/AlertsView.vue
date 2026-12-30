@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Bell, Plus, Send, Trash2 } from 'lucide-vue-next'
+import { Bell, Copy, Edit3, Plus, Power, RefreshCw, Send, Trash2 } from 'lucide-vue-next'
 import type { AlertChannel, AlertChannelInput, AlertEvent, AlertRule, AlertRuleInput, ServerConfig } from '../api/tauri'
 import { api } from '../api/tauri'
+import ContextMenu, { type ContextMenuItem } from '../components/ContextMenu.vue'
+import { copyToClipboard } from '../utils/clipboard'
 import { formatDateTime } from '../utils/format'
 
 const props = defineProps<{
@@ -194,6 +196,117 @@ function chTypeText(t: string) {
   }
   return map[t] || t
 }
+
+const ctxMenu = ref<{
+  open: boolean
+  x: number
+  y: number
+  title: string
+  subtitle: string
+  items: ContextMenuItem[]
+}>({
+  open: false,
+  x: 0,
+  y: 0,
+  title: '',
+  subtitle: '',
+  items: [],
+})
+
+async function toggleRuleEnabled(r: AlertRule) {
+  try {
+    await api.saveAlertRule({
+      id: r.id,
+      serverId: r.serverId,
+      name: r.name,
+      metricType: r.metricType,
+      threshold: r.threshold,
+      consecutiveHits: r.consecutiveHits,
+      cooldownSec: r.cooldownSec,
+      channelIds: [...r.channelIds],
+      notifyRecovery: r.notifyRecovery,
+      autoHealEnabled: r.autoHealEnabled,
+      autoHealCmd: r.autoHealCmd,
+      enabled: !r.enabled,
+    })
+    toastMsg.value = `${r.name} 已${r.enabled ? '停用' : '启用'}`
+    await loadAll()
+  } catch (e) {
+    toastMsg.value = `操作失败: ${e}`
+  }
+}
+
+function openRuleMenu(r: AlertRule, ev: MouseEvent) {
+  ctxMenu.value = {
+    open: true,
+    x: ev.clientX,
+    y: ev.clientY,
+    title: r.name,
+    subtitle: `${metricText(r.metricType)}${r.metricType === 'offline' ? '' : ` ${r.threshold}%`}`,
+    items: [
+      { label: '编辑规则', icon: Edit3, action: () => openEditRule(r) },
+      {
+        label: r.enabled ? '停用规则' : '启用规则',
+        icon: Power,
+        action: () => void toggleRuleEnabled(r),
+      },
+      { divider: true },
+      {
+        label: '删除规则',
+        icon: Trash2,
+        danger: true,
+        action: () => void removeRule(r.id),
+      },
+    ],
+  }
+}
+
+function openChannelMenu(c: AlertChannel, ev: MouseEvent) {
+  ctxMenu.value = {
+    open: true,
+    x: ev.clientX,
+    y: ev.clientY,
+    title: c.name,
+    subtitle: chTypeText(c.channelType),
+    items: [
+      { label: '测试推送', icon: Send, action: () => void testCh(c) },
+      { label: '编辑渠道', icon: Edit3, action: () => openEditCh(c) },
+      { divider: true },
+      {
+        label: '删除渠道',
+        icon: Trash2,
+        danger: true,
+        action: () => void removeCh(c.id),
+      },
+    ],
+  }
+}
+
+function openEventMenu(evItem: AlertEvent, ev: MouseEvent) {
+  const detail = `[${evItem.serverName}] ${evItem.ruleName}: ${evItem.message}`
+  ctxMenu.value = {
+    open: true,
+    x: ev.clientX,
+    y: ev.clientY,
+    title: evItem.serverName,
+    subtitle: evItem.ruleName,
+    items: [
+      {
+        label: '复制告警详情',
+        icon: Copy,
+        action: async () => {
+          const ok = await copyToClipboard(detail)
+          toastMsg.value = ok ? '已复制告警详情' : '复制失败'
+        },
+      },
+      {
+        label: '刷新告警流水',
+        icon: RefreshCw,
+        action: () => emit('refresh-events'),
+      },
+    ],
+  }
+}
 </script>
 
 <template>
@@ -256,7 +369,7 @@ function chTypeText(t: string) {
           <tr v-if="visibleRules.length === 0">
             <td colspan="7" class="empty-cell">暂无告警规则，点击右上角「新建规则」。</td>
           </tr>
-          <tr v-for="r in visibleRules" :key="r.id">
+          <tr v-for="r in visibleRules" :key="r.id" @contextmenu.prevent.stop="openRuleMenu(r, $event)">
             <td><strong>{{ r.name }}</strong></td>
             <td>{{ r.serverId ? servers.find((s) => s.id === r.serverId)?.name || `#${r.serverId}` : '全部节点' }}</td>
             <td class="tabular">
@@ -297,7 +410,7 @@ function chTypeText(t: string) {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="c in channels" :key="c.id">
+          <tr v-for="c in channels" :key="c.id" @contextmenu.prevent.stop="openChannelMenu(c, $event)">
             <td><strong>{{ c.name }}</strong></td>
             <td>{{ chTypeText(c.channelType) }}</td>
             <td>{{ c.hasSecret ? '已加密保存密钥' : '-' }}</td>
@@ -348,20 +461,20 @@ function chTypeText(t: string) {
           <tr v-if="visibleEvents.length === 0">
             <td colspan="6" class="empty-cell">暂无告警历史记录。</td>
           </tr>
-          <tr v-for="ev in visibleEvents" :key="ev.id">
-            <td class="tabular">{{ formatDateTime(ev.triggeredAt) }}</td>
+          <tr v-for="evItem in visibleEvents" :key="evItem.id" @contextmenu.prevent.stop="openEventMenu(evItem, $event)">
+            <td class="tabular">{{ formatDateTime(evItem.triggeredAt) }}</td>
             <td>
-              <span class="badge" :class="ev.state === 'firing' ? 'badge-danger' : 'badge-ok'">
-                {{ ev.state === 'firing' ? '告警中' : '已恢复' }}
+              <span class="badge" :class="evItem.state === 'firing' ? 'badge-danger' : 'badge-ok'">
+                {{ evItem.state === 'firing' ? '告警中' : '已恢复' }}
               </span>
             </td>
             <td>
-              <div><strong>{{ ev.serverName }}</strong></div>
-              <div class="sub">{{ ev.ruleName }}</div>
+              <div><strong>{{ evItem.serverName }}</strong></div>
+              <div class="sub">{{ evItem.ruleName }}</div>
             </td>
-            <td>{{ ev.message }}</td>
-            <td class="sub">{{ ev.notifiedStatus }}</td>
-            <td class="mono sub">{{ ev.autoHealOutput || '-' }}</td>
+            <td>{{ evItem.message }}</td>
+            <td class="sub">{{ evItem.notifiedStatus }}</td>
+            <td class="mono sub">{{ evItem.autoHealOutput || '-' }}</td>
           </tr>
         </tbody>
       </table>
@@ -528,6 +641,16 @@ function chTypeText(t: string) {
         </div>
       </div>
     </div>
+
+    <ContextMenu
+      :open="ctxMenu.open"
+      :x="ctxMenu.x"
+      :y="ctxMenu.y"
+      :title="ctxMenu.title"
+      :subtitle="ctxMenu.subtitle"
+      :items="ctxMenu.items"
+      @close="ctxMenu.open = false"
+    />
   </div>
 </template>
 

@@ -18,6 +18,8 @@ import {
 } from 'lucide-vue-next'
 import type { QuickCommand, ServerConfig } from '../api/tauri'
 import { api, isTauriEnv, subscribeTerminalEvents } from '../api/tauri'
+import ContextMenu, { type ContextMenuItem } from '../components/ContextMenu.vue'
+import { copyToClipboard } from '../utils/clipboard'
 
 const props = defineProps<{
   servers: ServerConfig[]
@@ -529,6 +531,95 @@ async function closeTab(tabId: string) {
   }
 }
 
+function closeOtherTabs(keepTabId: string) {
+  const toClose = visibleTabs.value.filter((t) => t.tabId !== keepTabId).map((t) => t.tabId)
+  for (const id of toClose) {
+    closeTab(id)
+  }
+  activeTabId.value = keepTabId
+}
+
+function closeAllVisibleTabs() {
+  const toClose = visibleTabs.value.map((t) => t.tabId)
+  for (const id of toClose) {
+    closeTab(id)
+  }
+}
+
+const tabCtxMenu = ref<{
+  open: boolean
+  x: number
+  y: number
+  title: string
+  subtitle: string
+  items: ContextMenuItem[]
+}>({
+  open: false,
+  x: 0,
+  y: 0,
+  title: '',
+  subtitle: '',
+  items: [],
+})
+
+function openTabMenu(tab: TermTab, ev: MouseEvent) {
+  const addr = `${tab.username}@${tab.host}`
+  const hasOthers = visibleTabs.value.length > 1
+  tabCtxMenu.value = {
+    open: true,
+    x: ev.clientX,
+    y: ev.clientY,
+    title: tab.title,
+    subtitle: addr,
+    items: [
+      {
+        label: '新建同服终端',
+        icon: Plus,
+        action: () => void openTabForServer(tab.serverId),
+      },
+      {
+        label: '重新建立 Shell',
+        icon: RotateCcw,
+        disabled: tab.status === 'connecting',
+        action: () => void connectTabSession(tab),
+      },
+      {
+        label: '清空屏幕',
+        icon: Eraser,
+        action: () => {
+          activeTabId.value = tab.tabId
+          clearTerminal()
+        },
+      },
+      { divider: true },
+      {
+        label: '复制主机连接串',
+        icon: Copy,
+        action: async () => {
+          const ok = await copyToClipboard(addr)
+          showToast(ok ? `已复制：${addr}` : '复制失败')
+        },
+      },
+      { divider: true },
+      {
+        label: '关闭当前标签',
+        icon: X,
+        action: () => closeTab(tab.tabId),
+      },
+      {
+        label: '关闭其他标签',
+        disabled: !hasOthers,
+        action: () => closeOtherTabs(tab.tabId),
+      },
+      {
+        label: '关闭全部标签',
+        danger: true,
+        action: () => closeAllVisibleTabs(),
+      },
+    ],
+  }
+}
+
 function clearTerminal() {
   if (!activeTabId.value) return
   const inst = instances.get(activeTabId.value)
@@ -728,6 +819,7 @@ defineExpose({
         class="term-tab"
         :class="{ active: tab.tabId === activeTabId }"
         @click="activeTabId = tab.tabId"
+        @contextmenu.prevent.stop="openTabMenu(tab, $event)"
       >
         <span
           class="status-dot"
@@ -826,6 +918,16 @@ defineExpose({
         </div>
       </div>
     </div>
+
+    <ContextMenu
+      :open="tabCtxMenu.open"
+      :x="tabCtxMenu.x"
+      :y="tabCtxMenu.y"
+      :title="tabCtxMenu.title"
+      :subtitle="tabCtxMenu.subtitle"
+      :items="tabCtxMenu.items"
+      @close="tabCtxMenu.open = false"
+    />
   </div>
 </template>
 
