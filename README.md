@@ -48,6 +48,6 @@ src-tauri/src/      Rust 后端
   db/ secret/       本地数据库与凭据安全存储
 ```
 
-## 迁移说明（2026-12-28）
+## 图标说明
 
-本仓库由自建 Gitea 迁移到 GitHub，为代码文本快照：原 git 历史保留在 Gitea 备份中；`src-tauri/icons/` 下 4 个图标二进制未随快照迁移，打包前需补齐图标文件。
+本地打包前若缺失 `src-tauri/icons/` 下的图标文件，可运行 `node scripts/gen-icons.mjs` 生成占位图标，或自行补齐正式应用图标。

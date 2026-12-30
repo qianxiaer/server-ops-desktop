@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // 生成占位应用图标（src-tauri/icons/ 下 4 个文件）。
 //
-// 背景：仓库由 Gitea 迁移到 GitHub 时图标二进制未随文本快照迁移，
-// GitHub 上缺 src-tauri/icons/ 会导致 tauri build 失败。
+// 背景：仓库缺少 src-tauri/icons/ 时会导致 tauri build 失败，
 // 本脚本用纯 Node（zlib 内置）画一个与界面同色系的服务器机箱占位图标，
 // 发版 workflow 在图标缺失时自动调用；alex 本机补传真实图标后，
 // workflow 检测到图标已存在便不再生成，本脚本默认也不覆盖已有文件
