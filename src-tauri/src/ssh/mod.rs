@@ -1,5 +1,6 @@
 pub mod config_import;
 pub mod parser;
+pub mod proxy;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -12,9 +13,10 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::models::{CommandExecResult, ServerConfig, SshTestResult};
 
-/// 统一的 SSH 认证材料：支持密码、本机私钥文件与内存解密的托管私钥 PEM（不落盘明文）。
+/// 统一的 SSH 认证材料：支持密码、本机私钥文件与内存解密的托管私钥 PEM（不落盘明文），
+/// 并可选携带节点自定义代理密码。
 #[derive(Clone)]
-pub enum SshAuthMaterial {
+pub enum SshAuthKind {
     Password(String),
     KeyFile {
         path: String,
@@ -24,6 +26,12 @@ pub enum SshAuthMaterial {
         pem: String,
         passphrase: Option<String>,
     },
+}
+
+#[derive(Clone)]
+pub struct SshAuthMaterial {
+    pub kind: SshAuthKind,
+    pub proxy_password: Option<String>,
 }
 
 pub struct TofuHandler {
@@ -65,6 +73,7 @@ impl client::Handler for TofuHandler {
 pub struct ConnectOutcome {
     pub handle: Handle<TofuHandler>,
     pub observed_fingerprint: String,
+    pub used_proxy: Option<String>,
 }
 
 /// 建立一次 SSH 连接并完成认证（纯连接，未入池）。
@@ -78,30 +87,86 @@ pub async fn establish_connection(
     let cfg = Arc::new(cfg);
 
     let (handler, fp_holder) = TofuHandler::new(server.host_fingerprint.clone());
-    let addr = (server.host.as_str(), server.port);
     let timeout = Duration::from_secs(server.connect_timeout_sec.max(3));
 
-    let mut handle = tokio::time::timeout(timeout, client::connect(cfg, addr, handler))
-        .await
-        .map_err(|_| format!("连接 {}:{} 超时 ({}s)", server.host, server.port, timeout.as_secs()))?
-        .map_err(|e| {
-            let msg = e.to_string();
-            let observed = fp_holder
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .unwrap_or_default();
-            if !server.host_fingerprint.is_empty()
-                && !observed.is_empty()
-                && observed != server.host_fingerprint
-            {
-                return format!(
-                    "FINGERPRINT_MISMATCH: 主机公钥指纹变更！期望 {}，实际 {}。若服务器重装过系统，请在节点配置中重置指纹",
-                    server.host_fingerprint, observed
-                );
+    let (mut handle, used_proxy) = tokio::time::timeout(timeout, async {
+        let (stream, used_proxy) =
+            proxy::connect_tcp_stream(server, auth.proxy_password.as_deref()).await?;
+        let handle = client::connect_stream(cfg, stream, handler)
+            .await
+            .map_err(|e| {
+                let msg = e.to_string();
+                let observed = fp_holder
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_default();
+                if !server.host_fingerprint.is_empty()
+                    && !observed.is_empty()
+                    && observed != server.host_fingerprint
+                {
+                    return format!(
+                        "FINGERPRINT_MISMATCH: 主机公钥指纹变更！期望 {}，实际 {}。若服务器重装过系统，请在节点配置中重置指纹",
+                        server.host_fingerprint, observed
+                    );
+                }
+                if let Some(ref p) = used_proxy {
+                    format!("经代理 {} SSH 握手失败: {}", p, msg)
+                } else {
+                    format!("SSH 连接失败: {}", msg)
+                }
+            })?;
+        Ok::<_, String>((handle, used_proxy))
+    })
+    .await
+    .map_err(|_| {
+        let mode = proxy::normalize_proxy_mode(&server.proxy_mode);
+        match mode {
+            "custom" => format!(
+                "经自定义代理 {} 连接 {}:{} 超时 ({}s)",
+                server.proxy_url.trim(),
+                server.host,
+                server.port,
+                timeout.as_secs()
+            ),
+            "system" => {
+                if let Some(ep) = proxy::detect_system_proxy(&server.host) {
+                    format!(
+                        "经系统代理 {} 连接 {}:{} 超时 ({}s)",
+                        ep.display_addr(),
+                        server.host,
+                        server.port,
+                        timeout.as_secs()
+                    )
+                } else {
+                    format!(
+                        "连接 {}:{} 超时 ({}s)",
+                        server.host,
+                        server.port,
+                        timeout.as_secs()
+                    )
+                }
             }
-            format!("SSH 连接失败: {}", msg)
-        })?;
+            _ => {
+                if let Some(sys_proxy) = proxy::describe_active_system_proxy() {
+                    format!(
+                        "连接 {}:{} 超时 ({}s)（检测到本机已开启系统代理 {}，若直连受阻可在节点配置中开启「跟随系统代理」）",
+                        server.host,
+                        server.port,
+                        timeout.as_secs(),
+                        sys_proxy
+                    )
+                } else {
+                    format!(
+                        "连接 {}:{} 超时 ({}s)",
+                        server.host,
+                        server.port,
+                        timeout.as_secs()
+                    )
+                }
+            }
+        }
+    })??;
 
     let observed_fp = fp_holder
         .lock()
@@ -109,8 +174,8 @@ pub async fn establish_connection(
         .and_then(|g| g.clone())
         .unwrap_or_default();
 
-    let auth_res = match auth {
-        SshAuthMaterial::KeyPem { pem, passphrase } => {
+    let auth_res = match &auth.kind {
+        SshAuthKind::KeyPem { pem, passphrase } => {
             if pem.trim().is_empty() {
                 return Err("AUTH_FAILED: 托管私钥内容为空".to_string());
             }
@@ -128,7 +193,7 @@ pub async fn establish_connection(
                 .await
                 .map_err(|e| format!("公钥认证过程出错: {}", e))?
         }
-        SshAuthMaterial::KeyFile { path, passphrase } => {
+        SshAuthKind::KeyFile { path, passphrase } => {
             if path.trim().is_empty() {
                 return Err("AUTH_FAILED: 未指定私钥文件路径".to_string());
             }
@@ -146,7 +211,7 @@ pub async fn establish_connection(
                 .await
                 .map_err(|e| format!("公钥认证过程出错: {}", e))?
         }
-        SshAuthMaterial::Password(pwd) => {
+        SshAuthKind::Password(pwd) => {
             if pwd.is_empty() {
                 return Err("AUTH_FAILED: 未提供 SSH 登录密码".to_string());
             }
@@ -167,6 +232,7 @@ pub async fn establish_connection(
     Ok(ConnectOutcome {
         handle,
         observed_fingerprint: observed_fp,
+        used_proxy,
     })
 }
 
@@ -562,9 +628,13 @@ impl SshPool {
                     }
                     Err(_) => (String::new(), false),
                 };
+                let message = match outcome.used_proxy {
+                    Some(ref p) => format!("SSH 连接与认证成功（经代理 {}）", p),
+                    None => "SSH 连接与认证成功".to_string(),
+                };
                 SshTestResult {
                     ok: true,
-                    message: "SSH 连接与认证成功".to_string(),
+                    message,
                     fingerprint: outcome.observed_fingerprint,
                     os_info,
                     has_docker,

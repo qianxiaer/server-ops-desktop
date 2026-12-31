@@ -43,6 +43,14 @@ pub struct ServerConfig {
     pub sort_order: i64,
     #[serde(default)]
     pub enabled_menus: Option<Vec<String>>,
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String, // "direct" | "system" | "custom"
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default)]
+    pub proxy_username: String,
+    #[serde(default)]
+    pub has_saved_proxy_password: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -93,10 +101,22 @@ pub struct ServerInput {
     pub tags: Vec<String>,
     #[serde(default)]
     pub enabled_menus: Option<Vec<String>>,
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String,
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default)]
+    pub proxy_username: String,
+    #[serde(default)]
+    pub proxy_password: Option<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_proxy_mode() -> String {
+    "direct".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +190,12 @@ pub struct ServerExportItem {
     pub sort_order: i64,
     #[serde(default)]
     pub enabled_menus: Option<Vec<String>>,
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String,
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default)]
+    pub proxy_username: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

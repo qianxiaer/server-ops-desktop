@@ -43,6 +43,10 @@ impl SecretStore {
         format!("server:{}:rmq_password", server_id)
     }
 
+    pub fn proxy_password(server_id: i64) -> String {
+        format!("server:{}:proxy_password", server_id)
+    }
+
     pub fn channel_key(channel_id: i64) -> String {
         format!("channel:{}:secret", channel_id)
     }

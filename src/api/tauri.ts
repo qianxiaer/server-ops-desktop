@@ -2,6 +2,8 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 
+export type ProxyMode = 'direct' | 'system' | 'custom'
+
 export interface ServerConfig {
   id: number
   name: string
@@ -38,6 +40,10 @@ export interface ServerConfig {
   tags: string[]
   sortOrder: number
   enabledMenus: string[] | null
+  proxyMode: ProxyMode
+  proxyUrl: string
+  proxyUsername: string
+  hasSavedProxyPassword: boolean
   createdAt: number
   updatedAt: number
 }
@@ -73,6 +79,10 @@ export interface ServerInput {
   rmqPassword?: string | null
   tags: string[]
   enabledMenus?: string[] | null
+  proxyMode: ProxyMode
+  proxyUrl: string
+  proxyUsername: string
+  proxyPassword?: string | null
 }
 
 export interface SshTestResult {

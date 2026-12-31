@@ -12,7 +12,7 @@ use crate::models::{MetricSample, NodeRuntimeState, OpsAuditLog, ServerConfig};
 use crate::ops::validate_safe_command;
 use crate::secret::SecretStore;
 use crate::ssh::parser::{parse_metrics_output, METRICS_COLLECT_CMD};
-use crate::ssh::{SshAuthMaterial, SshPool};
+use crate::ssh::{SshAuthKind, SshAuthMaterial, SshPool};
 
 pub struct AppState {
     pub db: Arc<Database>,
@@ -35,14 +35,15 @@ impl AppState {
         }
     }
 
-    /// 统一解析服务器的 SSH 认证材料（密码 / 传统私钥文件 / 托管加密密钥库 PEM / 引用密钥库文件）。
+    /// 统一解析服务器的 SSH 认证材料（密码 / 传统私钥文件 / 托管加密密钥库 PEM / 引用密钥库文件），
+    /// 并同步加载节点自定义代理密码（如有）。
     pub fn resolve_server_auth(
         &self,
         server: &ServerConfig,
         override_secret: Option<&str>,
     ) -> Result<SshAuthMaterial, String> {
         let ov = override_secret.filter(|s| !s.is_empty()).map(str::to_string);
-        if server.auth_type == "key" {
+        let kind = if server.auth_type == "key" {
             if let Some(key_id) = server.ssh_key_id {
                 let rec = self
                     .db
@@ -54,15 +55,15 @@ impl AppState {
                     .or_else(|| self.secrets.get_secret(&SecretStore::ssh_key_passphrase(key_id)));
                 if rec.storage_mode == "vault" {
                     let pem = crate::ssh_keys::decrypt_vault_pem(&self.secrets, &rec.private_key_enc)?;
-                    Ok(SshAuthMaterial::KeyPem { pem, passphrase })
+                    SshAuthKind::KeyPem { pem, passphrase }
                 } else {
                     if rec.file_path.trim().is_empty() {
                         return Err("AUTH_FAILED: 关联的本机密钥文件路径为空".to_string());
                     }
-                    Ok(SshAuthMaterial::KeyFile {
+                    SshAuthKind::KeyFile {
                         path: rec.file_path,
                         passphrase,
-                    })
+                    }
                 }
             } else {
                 let passphrase = ov.or_else(|| {
@@ -72,10 +73,10 @@ impl AppState {
                         None
                     }
                 });
-                Ok(SshAuthMaterial::KeyFile {
+                SshAuthKind::KeyFile {
                     path: server.key_path.clone(),
                     passphrase,
-                })
+                }
             }
         } else {
             let pwd = ov
@@ -87,8 +88,20 @@ impl AppState {
                     }
                 })
                 .unwrap_or_default();
-            Ok(SshAuthMaterial::Password(pwd))
-        }
+            SshAuthKind::Password(pwd)
+        };
+
+        let proxy_password = if server.proxy_mode == "custom" && server.id > 0 {
+            self.secrets
+                .get_secret(&SecretStore::proxy_password(server.id))
+        } else {
+            None
+        };
+
+        Ok(SshAuthMaterial {
+            kind,
+            proxy_password,
+        })
     }
 }
 

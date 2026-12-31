@@ -211,6 +211,10 @@ mod tests {
             tags: vec![],
             sort_order: 0,
             enabled_menus: None,
+            proxy_mode: "direct".to_string(),
+            proxy_url: "".to_string(),
+            proxy_username: "".to_string(),
+            has_saved_proxy_password: false,
             created_at: 0,
             updated_at: 0,
         }

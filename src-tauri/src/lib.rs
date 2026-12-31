@@ -56,6 +56,7 @@ fn hydrate_server(state: &AppState, mut srv: ServerConfig) -> ServerConfig {
     srv.has_saved_secret = state.secrets.has_secret(&SecretStore::server_key(srv.id));
     srv.has_saved_bt_key = state.secrets.has_secret(&SecretStore::bt_api_key(srv.id));
     srv.has_saved_rmq_password = state.secrets.has_secret(&SecretStore::rmq_password(srv.id));
+    srv.has_saved_proxy_password = state.secrets.has_secret(&SecretStore::proxy_password(srv.id));
     srv.ssh_key_name = srv
         .ssh_key_id
         .and_then(|kid| state.db.get_ssh_key(kid).ok().flatten())
@@ -81,6 +82,9 @@ async fn save_server(
 ) -> Result<ServerConfig, String> {
     if input.name.trim().is_empty() || input.host.trim().is_empty() {
         return Err("节点名称与主机地址不能为空".to_string());
+    }
+    if crate::ssh::proxy::normalize_proxy_mode(&input.proxy_mode) == "custom" {
+        crate::ssh::proxy::validate_custom_proxy_url(&input.proxy_url)?;
     }
     let id = state.db.upsert_server(&input)?;
 
@@ -117,6 +121,18 @@ async fn save_server(
         }
     }
 
+    if crate::ssh::proxy::normalize_proxy_mode(&input.proxy_mode) == "custom" {
+        if let Some(ref proxy_pwd) = input.proxy_password {
+            if !proxy_pwd.is_empty() {
+                state
+                    .secrets
+                    .save_secret(&SecretStore::proxy_password(id), proxy_pwd, true)?;
+            }
+        }
+    } else {
+        state.secrets.delete_secret(&SecretStore::proxy_password(id));
+    }
+
     // 使旧 SSH 连接失效以便按新配置生效
     state.ssh_pool.invalidate(id).await;
     if let Ok(mut rt) = state.runtimes.write() {
@@ -149,6 +165,7 @@ async fn delete_server(state: State<'_, Arc<AppState>>, id: i64) -> Result<(), S
     state.secrets.delete_secret(&SecretStore::server_key(id));
     state.secrets.delete_secret(&SecretStore::bt_api_key(id));
     state.secrets.delete_secret(&SecretStore::rmq_password(id));
+    state.secrets.delete_secret(&SecretStore::proxy_password(id));
     state.db.delete_server(id)?;
     if let Ok(mut rt) = state.runtimes.write() {
         rt.remove(&id);
@@ -193,6 +210,10 @@ fn clone_server(state: State<'_, Arc<AppState>>, id: i64) -> Result<ServerConfig
         rmq_password: None,
         tags: orig.tags,
         enabled_menus: orig.enabled_menus,
+        proxy_mode: orig.proxy_mode,
+        proxy_url: orig.proxy_url,
+        proxy_username: orig.proxy_username,
+        proxy_password: None,
     })?;
     if let Some(sec) = state.secrets.get_secret(&SecretStore::server_key(id)) {
         let _ = state
@@ -208,6 +229,11 @@ fn clone_server(state: State<'_, Arc<AppState>>, id: i64) -> Result<ServerConfig
         let _ = state
             .secrets
             .save_secret(&SecretStore::rmq_password(new_id), &rmq_p, true);
+    }
+    if let Some(proxy_p) = state.secrets.get_secret(&SecretStore::proxy_password(id)) {
+        let _ = state
+            .secrets
+            .save_secret(&SecretStore::proxy_password(new_id), &proxy_p, true);
     }
     let srv = state
         .db
@@ -234,8 +260,22 @@ async fn test_server_connection(
     if input.host.trim().is_empty() {
         return Err("主机地址不能为空".to_string());
     }
+    let proxy_mode = crate::ssh::proxy::normalize_proxy_mode(&input.proxy_mode).to_string();
+    if proxy_mode == "custom" {
+        if let Err(err) = crate::ssh::proxy::validate_custom_proxy_url(&input.proxy_url) {
+            return Ok(SshTestResult {
+                ok: false,
+                message: err,
+                fingerprint: String::new(),
+                os_info: String::new(),
+                has_docker: false,
+                latency_ms: 0,
+            });
+        }
+    }
     let mut existing_fp = String::new();
     let secret_override = input.secret.clone().filter(|s| !s.is_empty());
+    let proxy_password_override = input.proxy_password.clone().filter(|s| !s.is_empty());
     if let Some(id) = input.id {
         if let Some(srv) = state.db.get_server(id)? {
             existing_fp = srv.host_fingerprint;
@@ -278,11 +318,15 @@ async fn test_server_connection(
         tags: input.tags,
         sort_order: 0,
         enabled_menus: input.enabled_menus,
+        proxy_mode,
+        proxy_url: input.proxy_url.trim().to_string(),
+        proxy_username: input.proxy_username.trim().to_string(),
+        has_saved_proxy_password: false,
         created_at: 0,
         updated_at: 0,
     };
 
-    let auth = match state.resolve_server_auth(&tmp_cfg, secret_override.as_deref()) {
+    let mut auth = match state.resolve_server_auth(&tmp_cfg, secret_override.as_deref()) {
         Ok(a) => a,
         Err(e) => {
             return Ok(SshTestResult {
@@ -295,6 +339,9 @@ async fn test_server_connection(
             });
         }
     };
+    if let Some(pp) = proxy_password_override {
+        auth.proxy_password = Some(pp);
+    }
     let res = SshPool::test_connection(&tmp_cfg, &auth).await;
     if res.ok {
         if let Some(id) = input.id {
@@ -352,6 +399,10 @@ fn import_ssh_candidates(
             rmq_password: None,
             tags: Vec::new(),
             enabled_menus: None,
+            proxy_mode: "direct".to_string(),
+            proxy_url: String::new(),
+            proxy_username: String::new(),
+            proxy_password: None,
         })?;
         imported += 1;
     }
@@ -393,6 +444,9 @@ fn export_servers_json(state: State<'_, Arc<AppState>>) -> Result<String, String
                 tags: s.tags,
                 sort_order: s.sort_order,
                 enabled_menus: s.enabled_menus,
+                proxy_mode: s.proxy_mode,
+                proxy_url: s.proxy_url,
+                proxy_username: s.proxy_username,
             })
             .collect(),
     };
@@ -436,6 +490,10 @@ fn import_servers_json(state: State<'_, Arc<AppState>>, json_str: String) -> Res
             rmq_password: None,
             tags: s.tags,
             enabled_menus: s.enabled_menus,
+            proxy_mode: s.proxy_mode,
+            proxy_url: s.proxy_url,
+            proxy_username: s.proxy_username,
+            proxy_password: None,
         })?;
         count += 1;
     }

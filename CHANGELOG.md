@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.3.2
+
+- 新增节点级 SSH 代理连接支持，解决本机直连服务器 TCP 端口受阻/超时问题：
+  - 支持三种模式：**直连（默认）**、**跟随系统代理**（自动读取 Windows 注册表系统代理及 `ProxyOverride` 绕过规则，并兼容环境变量 `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`）、**自定义代理**（支持 HTTP `CONNECT` 与 SOCKS5 隧道，支持账密认证及凭据管理器加密保存）；
+  - 统一接入 `establish_connection`（`russh::client::connect_stream`），覆盖监控采集、SSH 终端、SFTP 文件管理、端口转发及连接测试全链路；
+  - 直连超时若检测到本机已开启系统代理，在错误信息中附带切换提示以辅助快速排查。
+- 版本号 0.3.1 → 0.3.2（package.json / Cargo.toml / tauri.conf.json / Cargo.lock 同步）。
+
 ## 0.3.1
 
 - 升级桌面级右键菜单系统：

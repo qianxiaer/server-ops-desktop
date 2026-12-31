@@ -145,6 +145,9 @@ impl Database {
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 enabled_menus_json TEXT NOT NULL DEFAULT '',
+                proxy_mode TEXT NOT NULL DEFAULT 'direct',
+                proxy_url TEXT NOT NULL DEFAULT '',
+                proxy_username TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -290,6 +293,9 @@ impl Database {
             ("tags_json", "ALTER TABLE servers ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"),
             ("sort_order", "ALTER TABLE servers ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"),
             ("enabled_menus_json", "ALTER TABLE servers ADD COLUMN enabled_menus_json TEXT NOT NULL DEFAULT ''"),
+            ("proxy_mode", "ALTER TABLE servers ADD COLUMN proxy_mode TEXT NOT NULL DEFAULT 'direct'"),
+            ("proxy_url", "ALTER TABLE servers ADD COLUMN proxy_url TEXT NOT NULL DEFAULT ''"),
+            ("proxy_username", "ALTER TABLE servers ADD COLUMN proxy_username TEXT NOT NULL DEFAULT ''"),
         ];
         let had_sort_order = cols.iter().any(|c| c == "sort_order");
         for (col, sql) in migrations {
@@ -363,7 +369,8 @@ impl Database {
                  auto_connect, host_fingerprint, enabled, os_info, has_docker,
                  bt_panel_url, bt_via_ssh_tunnel, bt_api_enabled,
                  rmq_enabled, rmq_url, rmq_via_ssh_tunnel, rmq_username, rmq_deploy_hint,
-                 created_at, updated_at, tags_json, sort_order, enabled_menus_json
+                 created_at, updated_at, tags_json, sort_order, enabled_menus_json,
+                 proxy_mode, proxy_url, proxy_username
                  FROM servers ORDER BY sort_order ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -385,7 +392,8 @@ impl Database {
              auto_connect, host_fingerprint, enabled, os_info, has_docker,
              bt_panel_url, bt_via_ssh_tunnel, bt_api_enabled,
              rmq_enabled, rmq_url, rmq_via_ssh_tunnel, rmq_username, rmq_deploy_hint,
-             created_at, updated_at, tags_json, sort_order, enabled_menus_json
+             created_at, updated_at, tags_json, sort_order, enabled_menus_json,
+             proxy_mode, proxy_url, proxy_username
              FROM servers WHERE id = ?1",
             params![id],
             |row| Ok(Self::map_server_row(row)),
@@ -433,6 +441,10 @@ impl Database {
             tags: parse_tags_json(&tags_raw),
             sort_order: row.get(31).unwrap_or(0),
             enabled_menus: parse_enabled_menus_json(&menus_raw),
+            proxy_mode: crate::ssh::proxy::normalize_proxy_mode(&row.get::<_, String>(33).unwrap_or_default()).to_string(),
+            proxy_url: row.get(34).unwrap_or_default(),
+            proxy_username: row.get(35).unwrap_or_default(),
+            has_saved_proxy_password: false,
             created_at: row.get(28).unwrap_or(0),
             updated_at: row.get(29).unwrap_or(0),
         }
@@ -453,6 +465,17 @@ impl Database {
             Some(ref m) => serde_json::to_string(m).unwrap_or_default(),
             None => String::new(),
         };
+        let proxy_mode = crate::ssh::proxy::normalize_proxy_mode(&input.proxy_mode);
+        let proxy_url = if proxy_mode == "custom" {
+            input.proxy_url.trim().to_string()
+        } else {
+            String::new()
+        };
+        let proxy_username = if proxy_mode == "custom" {
+            input.proxy_username.trim().to_string()
+        } else {
+            String::new()
+        };
 
         if let Some(id) = input.id {
             conn.execute(
@@ -461,8 +484,8 @@ impl Database {
                  poll_interval_sec=?13, max_backoff_sec=?14, auto_connect=?15, enabled=?16,
                  bt_panel_url=?17, bt_via_ssh_tunnel=?18, bt_api_enabled=?19,
                  rmq_enabled=?20, rmq_url=?21, rmq_via_ssh_tunnel=?22, rmq_username=?23, rmq_deploy_hint=?24,
-                 tags_json=?25, enabled_menus_json=?26, updated_at=?27
-                 WHERE id=?28",
+                 tags_json=?25, enabled_menus_json=?26, proxy_mode=?27, proxy_url=?28, proxy_username=?29, updated_at=?30
+                 WHERE id=?31",
                 params![
                     input.name.trim(),
                     input.group_name.trim(),
@@ -490,6 +513,9 @@ impl Database {
                     input.rmq_deploy_hint.trim(),
                     tags_json,
                     menus_json,
+                    proxy_mode,
+                    proxy_url,
+                    proxy_username,
                     now,
                     id,
                 ],
@@ -506,8 +532,8 @@ impl Database {
                  auto_connect, host_fingerprint, enabled, os_info, has_docker,
                  bt_panel_url, bt_via_ssh_tunnel, bt_api_enabled,
                  rmq_enabled, rmq_url, rmq_via_ssh_tunnel, rmq_username, rmq_deploy_hint,
-                 tags_json, sort_order, enabled_menus_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, '', ?16, '', 0, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?28)",
+                 tags_json, sort_order, enabled_menus_json, proxy_mode, proxy_url, proxy_username, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, '', ?16, '', 0, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?31)",
                 params![
                     input.name.trim(),
                     input.group_name.trim(),
@@ -536,6 +562,9 @@ impl Database {
                     tags_json,
                     next_order,
                     menus_json,
+                    proxy_mode,
+                    proxy_url,
+                    proxy_username,
                     now,
                 ],
             )
@@ -1320,6 +1349,10 @@ mod tests {
                 rmq_password: None,
                 tags: vec!["生产".to_string(), "核心".to_string(), "生产".to_string()],
                 enabled_menus: Some(vec!["docker".to_string(), "terminal".to_string()]),
+                proxy_mode: "direct".to_string(),
+                proxy_url: String::new(),
+                proxy_username: String::new(),
+                proxy_password: None,
             })
             .unwrap();
         assert!(id > 0);
@@ -1454,6 +1487,9 @@ mod tests {
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 enabled_menus_json TEXT NOT NULL DEFAULT '',
+                proxy_mode TEXT NOT NULL DEFAULT 'direct',
+                proxy_url TEXT NOT NULL DEFAULT '',
+                proxy_username TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -1509,6 +1545,10 @@ mod tests {
                 rmq_password: None,
                 tags: vec![],
                 enabled_menus: None,
+                proxy_mode: "direct".to_string(),
+                proxy_url: String::new(),
+                proxy_username: String::new(),
+                proxy_password: None,
             })
             .unwrap();
 
@@ -1554,6 +1594,10 @@ mod tests {
                 rmq_password: None,
                 tags: vec!["测试".to_string()],
                 enabled_menus: None,
+                proxy_mode: "direct".to_string(),
+                proxy_url: String::new(),
+                proxy_username: String::new(),
+                proxy_password: None,
             })
             .unwrap();
         assert_eq!(updated_id, srv_id);
@@ -1606,6 +1650,10 @@ mod tests {
                 rmq_password: None,
                 tags: vec![],
                 enabled_menus: None,
+                proxy_mode: "direct".to_string(),
+                proxy_url: String::new(),
+                proxy_username: String::new(),
+                proxy_password: None,
             })
             .unwrap();
 

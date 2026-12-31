@@ -94,6 +94,10 @@ function defaultForm(): ServerInput {
     rmqPassword: '',
     tags: [],
     enabledMenus: null,
+    proxyMode: 'direct',
+    proxyUrl: '',
+    proxyUsername: '',
+    proxyPassword: '',
   }
 }
 
@@ -140,6 +144,7 @@ function toggleFormMenu(key: string) {
 const editingHasSecret = ref(false)
 const editingHasBtKey = ref(false)
 const editingHasRmqPassword = ref(false)
+const editingHasProxyPassword = ref(false)
 
 function openAdd() {
   form.value = defaultForm()
@@ -151,6 +156,7 @@ function openAdd() {
   editingHasSecret.value = false
   editingHasBtKey.value = false
   editingHasRmqPassword.value = false
+  editingHasProxyPassword.value = false
   testResult.value = null
   btTestResult.value = null
   rmqTestResult.value = null
@@ -190,6 +196,10 @@ function openEdit(srv: ServerConfig) {
     rmqPassword: '',
     tags: [...(srv.tags ?? [])],
     enabledMenus: srv.enabledMenus ? [...srv.enabledMenus] : null,
+    proxyMode: srv.proxyMode ?? 'direct',
+    proxyUrl: srv.proxyUrl ?? '',
+    proxyUsername: srv.proxyUsername ?? '',
+    proxyPassword: '',
   }
   tagDraft.value = ''
   customizeMenus.value = Array.isArray(srv.enabledMenus)
@@ -199,6 +209,7 @@ function openEdit(srv: ServerConfig) {
   editingHasSecret.value = srv.hasSavedSecret
   editingHasBtKey.value = srv.hasSavedBtKey
   editingHasRmqPassword.value = srv.hasSavedRmqPassword
+  editingHasProxyPassword.value = srv.hasSavedProxyPassword
   keySourceMode.value = srv.sshKeyId ? 'vault' : srv.authType === 'key' && srv.keyPath ? 'file' : 'vault'
   void loadSshKeys()
   testResult.value = null
@@ -222,6 +233,10 @@ async function pickKeyFile() {
 async function runTest() {
   formError.value = ''
   testResult.value = null
+  if (form.value.proxyMode === 'custom' && !form.value.proxyUrl.trim()) {
+    formError.value = '请填写自定义代理地址（例如 http://127.0.0.1:7897）'
+    return
+  }
   testing.value = true
   try {
     const payload: ServerInput = {
@@ -237,6 +252,7 @@ async function runTest() {
       secret: form.value.secret ? form.value.secret : null,
       btApiKey: form.value.btApiKey ? form.value.btApiKey : null,
       rmqPassword: form.value.rmqPassword ? form.value.rmqPassword : null,
+      proxyPassword: form.value.proxyPassword ? form.value.proxyPassword : null,
     }
     testResult.value = await api.testServerConnection(payload)
   } catch (e) {
@@ -298,6 +314,10 @@ async function submitForm() {
     formError.value = '请填写节点名称与主机地址'
     return
   }
+  if (form.value.proxyMode === 'custom' && !form.value.proxyUrl.trim()) {
+    formError.value = '请填写自定义代理地址（例如 http://127.0.0.1:7897）'
+    return
+  }
   saving.value = true
   try {
     if (tagDraft.value.trim()) {
@@ -316,6 +336,7 @@ async function submitForm() {
       secret: form.value.secret ? form.value.secret : null,
       btApiKey: form.value.btApiKey ? form.value.btApiKey : null,
       rmqPassword: form.value.rmqPassword ? form.value.rmqPassword : null,
+      proxyPassword: form.value.proxyPassword ? form.value.proxyPassword : null,
       tags: [...form.value.tags],
       enabledMenus: customizeMenus.value
         ? ALL_SERVER_MENU_KEYS.filter((k) => k === 'overview' || menuSelection.value.includes(k))
@@ -510,7 +531,14 @@ function openServerMenu(srv: ServerConfig, ev: MouseEvent, fromButton = false) {
                 <span v-for="t in srv.tags" :key="t" class="tag-pill-sm">{{ t }}</span>
               </div>
             </td>
-            <td class="mono">{{ srv.username }}@{{ srv.host }}:{{ srv.port }}</td>
+            <td class="mono">
+              <div>{{ srv.username }}@{{ srv.host }}:{{ srv.port }}</div>
+              <div v-if="srv.proxyMode && srv.proxyMode !== 'direct'" class="srv-tags-inline">
+                <span class="tag-pill-sm">
+                  {{ srv.proxyMode === 'system' ? '跟随系统代理' : '自定义代理' }}
+                </span>
+              </div>
+            </td>
             <td>
               <span class="badge badge-muted">
                 <KeyRound :size="11" />
@@ -703,6 +731,56 @@ function openServerMenu(srv: ServerConfig, ev: MouseEvent, fromButton = false) {
               <input v-model="form.enabled" type="checkbox" />
               <span>启用节点</span>
             </label>
+          </div>
+
+          <div class="bt-section">
+            <div class="bt-head">
+              <span><strong>SSH 连接代理（可选）</strong></span>
+              <span style="font-size: 11.5px; color: var(--text-muted)">
+                直连不通时可走本地系统代理或 HTTP/SOCKS5 代理
+              </span>
+            </div>
+            <div class="bt-fields">
+              <div class="form-row-full">
+                <label>
+                  <span>代理模式</span>
+                  <select v-model="form.proxyMode">
+                    <option value="direct">直连（默认）</option>
+                    <option value="system">跟随系统代理（自动读取 Windows 代理 / 环境变量）</option>
+                    <option value="custom">自定义代理（HTTP / SOCKS5）</option>
+                  </select>
+                </label>
+              </div>
+              <div v-if="form.proxyMode === 'system'" style="font-size: 11.5px; color: var(--text-secondary)">
+                将自动读取当前 Windows 系统代理设置（遵守代理绕过列表）；若未开启系统代理则自动回退直连。注意避免将代理出口指向当前节点自身导致回环。
+              </div>
+              <template v-if="form.proxyMode === 'custom'">
+                <div class="form-row-full">
+                  <label>
+                    <span>代理地址 *</span>
+                    <input
+                      v-model="form.proxyUrl"
+                      class="mono"
+                      placeholder="http://127.0.0.1:7897 或 socks5://127.0.0.1:7897"
+                    />
+                  </label>
+                </div>
+                <div class="form-grid">
+                  <label>
+                    <span>代理用户名（可选）</span>
+                    <input v-model="form.proxyUsername" placeholder="无认证可留空" />
+                  </label>
+                  <label>
+                    <span>代理密码（可选）</span>
+                    <input
+                      v-model="form.proxyPassword"
+                      type="password"
+                      :placeholder="editingHasProxyPassword ? '已保存（留空保持不变）' : '无认证可留空'"
+                    />
+                  </label>
+                </div>
+              </template>
+            </div>
           </div>
 
           <div class="bt-section">
